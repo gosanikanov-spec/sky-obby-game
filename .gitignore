@@ -1,0 +1,12 @@
+obby
+*.exe
+*.o
+*.log
+Sky Obby.app/
+dist/
+.DS_Store
+# Arch build output
+packaging/arch/src/
+packaging/arch/pkg/
+packaging/arch/*.tar.*
+packaging/arch/raylib-*/

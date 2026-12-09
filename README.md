@@ -1,0 +1,99 @@
+# Sky Obby
+
+A multiplayer 3D obstacle course ("obby") written in C++ with [raylib](https://www.raylib.com/).
+Jump across floating platforms above a lava sea, dodge spinning bars and wrecking balls,
+push crates, ride conveyor belts and race your friends to the golden finish.
+
+![Sky Obby icon](icon/skyobby-icon-1024.png)
+
+## Features
+
+- 8 stages with checkpoints: stepping stones, moving platforms, kill bricks, a spinning
+  sweeper, a wrecking-ball bridge, a bounce pad with falling tiles, a crate wall and a
+  backwards conveyor belt
+- Snappy obby-style movement, flings, and a character that falls apart when you die
+- Physically based lighting, soft sun shadows, ambient occlusion, bloom, sun rays and
+  procedural materials
+- Multiplayer for up to 12 players, a list of games on your network, server names and an
+  admin panel for the host
+- Optional internet hosting (UPnP / NAT-PMP port mapping) and Discord status with Join
+- Runs on macOS, Windows and Linux
+
+## Controls
+
+| Key | Action |
+|---|---|
+| WASD | Move |
+| Space | Jump (hold to keep jumping) |
+| Right mouse | Look around |
+| Shift | Shift lock |
+| Scroll | Zoom |
+| R | Reset to checkpoint |
+| Esc | Menu: settings, online, Discord, admin |
+
+## Playing together
+
+Open the menu with Esc, go to **Online** and click **Host a game**. Players on the same
+network see your game listed and can join it with one click. For players elsewhere, turn on
+**Let players join over the internet**, or forward UDP port 7777 on your router.
+
+From a terminal:
+
+```
+obby host [name]                      host and play
+obby join <address> [name]            join a game
+obby server [internet] [--name "My server"]   run only the server
+```
+
+The player connecting from the same computer as the server is its admin and can kick, ban,
+bring players, announce messages and lock the server.
+
+## Building
+
+All platforms need a C++17 compiler and raylib 6.2.
+
+**macOS** (Homebrew):
+
+```
+brew install raylib
+clang++ -std=c++17 -O2 main.cpp -o obby -I/opt/homebrew/include /opt/homebrew/lib/libraylib.a \
+  -framework Cocoa -framework IOKit -framework CoreVideo -framework OpenGL \
+  -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -framework QuartzCore
+```
+
+**Arch Linux**: use the PKGBUILD in [`packaging/arch`](packaging/arch):
+
+```
+cd packaging/arch
+makepkg -si
+```
+
+**Linux** (other distributions): build raylib 6.2 from source, then
+
+```
+g++ -std=c++17 -O2 main.cpp -o obby -I<raylib>/src <raylib>/src/libraylib.a -lGL -lm -lpthread -ldl -lrt -lX11
+```
+
+**Windows** (cross-compiling with MinGW-w64, raylib built for Windows):
+
+```
+x86_64-w64-mingw32-g++ -std=c++17 -O2 main.cpp platform_win.cpp -o SkyObby.exe -I<raylib>/src \
+  <raylib-win>/libraylib.a -lopengl32 -lgdi32 -lwinmm -lws2_32 -liphlpapi \
+  -static -static-libgcc -static-libstdc++ -mwindows
+```
+
+## Files
+
+| File | What it does |
+|---|---|
+| `main.cpp` | The game: level, physics, character, rendering, menu |
+| `net.h` | Multiplayer: server, client, game list, admin commands |
+| `portmap.h` | Opens a router port for internet play (UPnP / NAT-PMP) |
+| `discord.h` | Discord status and Join, through Discord's local connection |
+| `platform.h`, `adapter.h`, `platform_win.cpp` | Differences between macOS, Windows and Linux |
+| `icon/` | App icon sources |
+
+## License
+
+All rights reserved. The source is shared for viewing and building only; no permission is
+given to copy, modify or redistribute it.

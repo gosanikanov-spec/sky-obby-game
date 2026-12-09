@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="tile"><rect x="92" y="92" width="840" height="840" rx="190"/></clipPath>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0a1440"/>
+      <stop offset="0.45" stop-color="#2a56c4"/>
+      <stop offset="0.72" stop-color="#7f8fe0"/>
+      <stop offset="0.86" stop-color="#ffb46b"/>
+      <stop offset="1" stop-color="#ff7a2e"/>
+    </linearGradient>
+    <radialGradient id="sunglow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fff6d0" stop-opacity="0.95"/>
+      <stop offset="0.35" stop-color="#ffd27a" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ff9a40" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="lava" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff8a1a"/>
+      <stop offset="0.4" stop-color="#d93a08"/>
+      <stop offset="1" stop-color="#5a0c02"/>
+    </linearGradient>
+    <radialGradient id="lavaglow" cx="0.5" cy="1" r="0.8">
+      <stop offset="0" stop-color="#ffb347" stop-opacity="0.7"/>
+      <stop offset="1" stop-color="#ff5a00" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="grassTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#9ef07a"/><stop offset="1" stop-color="#4fb43c"/>
+    </linearGradient>
+    <linearGradient id="stoneTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e9edf4"/><stop offset="1" stop-color="#a9b2c4"/>
+    </linearGradient>
+    <linearGradient id="goldTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fff0a0"/><stop offset="1" stop-color="#f5b52a"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.35"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="14"/></filter>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#1a0800" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <!-- tile drop shadow -->
+  <rect x="92" y="108" width="840" height="840" rx="190" fill="#000" opacity="0.28" filter="url(#soft)"/>
+
+  <g clip-path="url(#tile)">
+    <rect x="92" y="92" width="840" height="840" fill="url(#sky)"/>
+
+    <!-- stars -->
+    <g fill="#ffffff">
+      <circle cx="210" cy="190" r="4" opacity="0.8"/><circle cx="330" cy="140" r="3" opacity="0.6"/>
+      <circle cx="455" cy="215" r="3.5" opacity="0.7"/><circle cx="170" cy="300" r="2.5" opacity="0.5"/>
+      <circle cx="560" cy="150" r="2.5" opacity="0.55"/>
+    </g>
+
+    <!-- sun -->
+    <circle cx="742" cy="300" r="230" fill="url(#sunglow)"/>
+    <circle cx="742" cy="300" r="82" fill="#fff4cc"/>
+
+    <!-- distant mountains -->
+    <path d="M92 720 L210 600 L290 660 L380 560 L470 650 L560 590 L650 670 L760 575 L860 650 L932 610 L932 760 L92 760 Z" fill="#5a3a6e" opacity="0.55"/>
+
+    <!-- lava -->
+    <rect x="92" y="745" width="840" height="200" fill="url(#lava)"/>
+    <ellipse cx="512" cy="960" rx="560" ry="230" fill="url(#lavaglow)"/>
+    <g stroke="#ffe27a" stroke-linecap="round" fill="none" opacity="0.95">
+      <path d="M120 800 Q220 780 300 815 T470 805" stroke-width="7"/>
+      <path d="M520 840 Q640 815 720 850 T930 830" stroke-width="7"/>
+      <path d="M150 885 Q260 860 380 892" stroke-width="6"/>
+      <path d="M600 905 Q720 885 900 912" stroke-width="6"/>
+    </g>
+
+    <!-- block 1: mossy stone checkpoint -->
+    <g filter="url(#shadow)">
+      <path d="M170 660 L290 610 L410 660 L290 710 Z" fill="url(#grassTop)"/>
+      <path d="M170 660 L290 710 L290 800 L170 750 Z" fill="#7d8597"/>
+      <path d="M290 710 L410 660 L410 750 L290 800 Z" fill="#5b6273"/>
+      <path d="M170 660 L290 710 L290 722 L250 708 L230 724 L170 690 Z" fill="#4fae3f"/>
+      <path d="M290 710 L410 660 L410 676 L372 690 L350 704 L320 712 L290 726 Z" fill="#3c8f31"/>
+      <path d="M232 660 L290 636 L348 660 L290 684 Z" fill="#7dffb0" opacity="0.9"/>
+      <path d="M232 660 L290 636 L348 660 L290 684 Z" fill="#b8ffd6" opacity="0.6" filter="url(#soft)"/>
+    </g>
+
+    <!-- block 2: stone -->
+    <g filter="url(#shadow)">
+      <path d="M372 520 L472 478 L572 520 L472 562 Z" fill="url(#stoneTop)"/>
+      <path d="M372 520 L472 562 L472 640 L372 598 Z" fill="#8a93a6"/>
+      <path d="M472 562 L572 520 L572 598 L472 640 Z" fill="#646d80"/>
+    </g>
+
+    <!-- block 3: golden finish with flag -->
+    <g filter="url(#shadow)">
+      <path d="M622 430 L752 375 L882 430 L752 485 Z" fill="url(#goldTop)"/>
+      <path d="M622 430 L752 485 L752 585 L622 530 Z" fill="#d18e16"/>
+      <path d="M752 485 L882 430 L882 530 L752 585 Z" fill="#a8690a"/>
+    </g>
+    <line x1="800" y1="418" x2="800" y2="250" stroke="#f4f4f4" stroke-width="10" stroke-linecap="round"/>
+    <g transform="translate(804 254)">
+      <rect width="112" height="72" fill="#ffffff" rx="4"/>
+      <g fill="#16161a">
+        <rect x="0" y="0" width="28" height="24"/><rect x="56" y="0" width="28" height="24"/>
+        <rect x="28" y="24" width="28" height="24"/><rect x="84" y="24" width="28" height="24"/>
+        <rect x="0" y="48" width="28" height="24"/><rect x="56" y="48" width="28" height="24"/>
+      </g>
+    </g>
+
+    <!-- jump arc -->
+    <path d="M472 498 Q470 430 532 418" fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round" stroke-dasharray="4 26" opacity="0.85"/>
+
+    <!-- jumping character -->
+    <g transform="translate(575 318) rotate(-12)" filter="url(#shadow)">
+      <!-- back leg and arm -->
+      <path d="M-6 52 L-34 82 L-30 116" stroke="#26365c" stroke-width="26" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      <path d="M-14 -8 L-48 -30 L-62 -66" stroke="#e2a47c" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      <!-- torso -->
+      <rect x="-30" y="-24" width="60" height="84" rx="28" fill="#3a6fe0"/>
+      <rect x="-30" y="-24" width="60" height="40" rx="20" fill="#ffffff" opacity="0.18"/>
+      <!-- front leg and arm -->
+      <path d="M10 52 L42 66 L52 104" stroke="#2f4374" stroke-width="26" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      <path d="M18 -6 L52 -28 L60 -64" stroke="#f0b48a" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      <!-- head -->
+      <circle cx="4" cy="-58" r="30" fill="#f0b48a"/>
+      <path d="M-26 -62 Q-24 -96 6 -94 Q34 -94 34 -64 Q20 -78 -2 -76 Q-16 -76 -26 -62 Z" fill="#3a2418"/>
+      <circle cx="18" cy="-56" r="4" fill="#1a1414"/>
+    </g>
+
+    <!-- glossy top highlight -->
+    <rect x="92" y="92" width="840" height="420" fill="url(#shine)"/>
+  </g>
+
+  <!-- tile edge -->
+  <rect x="92" y="92" width="840" height="840" rx="190" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="4"/>
+</svg>

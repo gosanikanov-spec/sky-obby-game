@@ -1,0 +1,2325 @@
+// Sky Obby: a multiplayer 3D obstacle course written in C++ with raylib.
+//
+//   ./obby                        play alone
+//   ./obby host [name]            run a server on this Mac and play on it
+//   ./obby server [port]          run only the server (no window)
+//   ./obby join <address> [name]  join a server
+//
+// Rendering: HDR scene with physically based lighting (GGX), soft sun shadows,
+// procedural materials (concrete, moss, wood, metal, fabric, skin, rock, lava) with
+// surface detail, screen-space ambient occlusion, bloom, sun rays, ACES tone mapping,
+// color grading, vignette, film grain and FXAA.
+
+#include "platform.h"   // must come before raylib.h
+#include "raylib.h"
+#include "rlgl.h"
+#include "raymath.h"
+#include "net.h"
+#include "portmap.h"
+#include "discord.h"
+#include <csignal>
+#include <vector>
+#include <cmath>
+#include <ctime>
+#include <thread>
+#include <algorithm>
+#include <string>
+
+// ---------- tuning ----------
+static const float G = 72.0f;
+static const float DT = 1.0f / 240.0f;
+static const float WALK = 5.8f;
+static const float JUMP = 18.5f;
+static const float ACCEL = 160.0f;
+static const float BOUNCE_LAUNCH = 37.0f;
+static const float PLAYER_MASS = 70.0f, CRATE_MASS = 60.0f;
+static const float KILL_Y = -8.0f;
+static const float RESPAWN_TIME = 1.6f;
+static const float SHADOW_HALF = 36.0f;
+
+enum Kind { NORMAL, BOUNCE, FALLING, CONVEYOR, CHECKPOINT, GOAL, WALL, KILL };
+enum Pattern {
+    P_CONCRETE = 0, P_LAVA = 1, P_NEON = 2, P_SKY = 3, P_CLOUD = 4, P_PLASTIC = 5, P_SKIN = 6, P_FABRIC = 7,
+    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16
+};
+
+struct Platform {
+    Vector3 base{}, size{};
+    Kind kind = NORMAL;
+    Color color{};
+    int pat = P_CONCRETE;
+    Vector3 axis{};
+    float amp = 0, speed = 0, phase = 0;
+    Vector3 belt{};
+    int cp = -1;
+    Vector3 pos{}, vel{};
+    int fallState = 0;
+    float fallTimer = 0;
+};
+struct Spinner { Vector3 c; float len, thick, height, omega, angle; };
+struct Pendulum { Vector3 pivot; float len, radius, amp, freq, phase, theta, omega; };
+struct Crate { Vector3 pos, vel, spawn, half; bool grounded; Vector3 groundVel; };
+struct Solid { Vector3 c, h, vel, belt; Kind kind; int src, idx; };
+struct Hit { int s, axis, sign; };
+struct Particle { Vector3 pos, vel; float life, maxLife, size, gravity; Color color; bool glow; };
+struct Piece { Vector3 pos, vel, radii, axis; float ang, spin; Color color; int pat; float life; };
+struct Blob { Vector3 p, r; };
+
+struct Look { Color shirt, pants, skin, hair, shoe; };
+struct Pose {
+    Vector3 pos;
+    float facing, walk, amt, vy;
+    bool grounded, tumbling;
+    Vector3 tAxis;
+    float tAngle;
+};
+
+struct Player {
+    Vector3 pos{}, vel{}, half{0.35f, 0.9f, 0.35f};
+    bool grounded = false;
+    Vector3 groundVel{};
+    int groundSrc = -1, groundIdx = -1;
+    float coyote = 0, jumpBuf = 0, facing = 0, walk = 0;
+    float tumble = 0, tumbleAngle = 0;
+    Vector3 tumbleAxis{1, 0, 0};
+    float dead = 0;
+    Vector3 spawn{};
+    int checkpoint = 0, deaths = 0;
+    float time = 0;
+    bool finished = false;
+};
+
+static std::vector<Platform> plats;
+static std::vector<Spinner> spinners;
+static std::vector<Pendulum> pends;
+static std::vector<Crate> crates;
+static std::vector<Solid> solids;
+static std::vector<Particle> particles;
+static std::vector<Piece> pieces;
+static std::vector<std::vector<Blob>> clouds;
+static std::vector<Blob> rocks;
+static Player pl;
+static float worldTime = 0;
+static float toastTimer = 0;
+static const char* toastText = "";
+static net::Client* client = nullptr;
+
+static const Color SHIRTS[] = {{58, 92, 150, 255}, {160, 52, 50, 255}, {62, 128, 78, 255}, {196, 146, 46, 255},
+                               {112, 70, 150, 255}, {44, 140, 150, 255}, {190, 92, 132, 255}, {92, 92, 98, 255},
+                               {210, 110, 50, 255}, {40, 60, 110, 255}, {150, 160, 60, 255}, {230, 230, 230, 255}};
+static Look LookFor(int id) {
+    Color skins[] = {{214, 162, 128, 255}, {176, 120, 86, 255}, {120, 80, 56, 255}, {232, 190, 160, 255}};
+    Color hairs[] = {{44, 30, 22, 255}, {20, 18, 18, 255}, {120, 80, 40, 255}, {170, 130, 70, 255}};
+    int i = id < 0 ? 0 : id;
+    return {SHIRTS[i % 12], {52, 70, 104, 255}, skins[i % 4], hairs[(i / 2) % 4], {235, 235, 238, 255}};
+}
+
+// ---------- helpers ----------
+static float& Comp(Vector3& v, int a) { return a == 0 ? v.x : (a == 1 ? v.y : v.z); }
+static float CompC(const Vector3& v, int a) { return a == 0 ? v.x : (a == 1 ? v.y : v.z); }
+static float Rand(float a, float b) { return a + (b - a) * (GetRandomValue(0, 10000) / 10000.0f); }
+
+static bool Overlap(Vector3 ac, Vector3 ah, Vector3 bc, Vector3 bh) {
+    const float e = 1e-4f;
+    return fabsf(ac.x - bc.x) < ah.x + bh.x - e && fabsf(ac.y - bc.y) < ah.y + bh.y - e &&
+           fabsf(ac.z - bc.z) < ah.z + bh.z - e;
+}
+
+static void MoveAxis(Vector3& pos, Vector3 half, int axis, float d, int skipSrc, int skipIdx, std::vector<Hit>& hits) {
+    Comp(pos, axis) += d;
+    for (int i = 0; i < (int)solids.size(); i++) {
+        const Solid& s = solids[i];
+        if (s.src == skipSrc && s.idx == skipIdx) continue;
+        if (!Overlap(pos, half, s.c, s.h)) continue;
+        float push = CompC(half, axis) + CompC(s.h, axis);
+        if (CompC(pos, axis) >= CompC(s.c, axis)) { Comp(pos, axis) = CompC(s.c, axis) + push; hits.push_back({i, axis, 1}); }
+        else                                      { Comp(pos, axis) = CompC(s.c, axis) - push; hits.push_back({i, axis, -1}); }
+    }
+}
+
+static int Add(float x, float top, float z, float sx, float sy, float sz, Kind k, Color c, int pat = -1) {
+    Platform p;
+    p.base = {x, top - sy * 0.5f, z};
+    p.size = {sx, sy, sz};
+    p.kind = k;
+    p.color = c;
+    p.pos = p.base;
+    if (pat >= 0) p.pat = pat;
+    else switch (k) {
+        case CHECKPOINT: p.pat = P_MOSSY; break;
+        case KILL: case BOUNCE: p.pat = P_NEON; break;
+        case CONVEYOR: p.pat = P_RUBBER; break;
+        case GOAL: p.pat = P_GOLD; break;
+        default: p.pat = P_CONCRETE;
+    }
+    plats.push_back(p);
+    return (int)plats.size() - 1;
+}
+
+static void Mover(int i, float amp, float speed, float phase) {
+    plats[i].axis = {1, 0, 0}; plats[i].amp = amp; plats[i].speed = speed; plats[i].phase = phase;
+}
+
+static Vector3 SpawnOn(const Platform& p) { return {p.base.x, p.base.y + p.size.y * 0.5f + pl.half.y + 0.01f, p.base.z}; }
+static Vector3 BobPos(const Pendulum& q) { return {q.pivot.x + q.len * sinf(q.theta), q.pivot.y - q.len * cosf(q.theta), q.pivot.z}; }
+static Vector3 BobVel(const Pendulum& q) { return {q.len * cosf(q.theta) * q.omega, q.len * sinf(q.theta) * q.omega, 0}; }
+
+static void Burst(Vector3 at, int n, Color c, float speed, float up, float size, float life, float gravity, bool glow = false) {
+    for (int i = 0; i < n; i++) {
+        float a = Rand(0, 2 * PI), s = Rand(0.3f, 1.0f) * speed;
+        particles.push_back({at, {cosf(a) * s, Rand(0.2f, 1.0f) * up, sinf(a) * s}, life, life, size * Rand(0.6f, 1.2f), gravity, c, glow});
+    }
+}
+
+static void Toast(const char* t) { toastText = t; toastTimer = 1.8f; }
+
+// ---------- level ----------
+static void BuildLevel() {
+    const Color moss = {88, 140, 52, 255}, stone = {160, 158, 152, 255}, blue = {70, 120, 190, 255};
+    const Color pink = {255, 70, 200, 255}, orange = {214, 140, 70, 255}, belt = {40, 40, 44, 255};
+    const Color wall = {176, 172, 164, 255}, wood = {150, 104, 64, 255}, gold = {255, 200, 80, 255};
+    const Color red = {255, 30, 24, 255};
+
+    plats[Add(0, 0, 0, 10, 1, 10, CHECKPOINT, moss)].cp = 0;
+    Add(0, 0.4f, 7, 2, 1, 2, NORMAL, stone);
+    Add(1.2f, 0.8f, 11, 2, 1, 2, NORMAL, stone);
+    Add(-1.2f, 1.2f, 15, 2, 1, 2, NORMAL, stone);
+    Add(0, 1.6f, 19, 2, 1, 2, NORMAL, stone);
+
+    plats[Add(0, 1.6f, 25, 6, 1, 6, CHECKPOINT, moss)].cp = 1;
+    Mover(Add(0, 1.6f, 31, 3, 0.6f, 3, NORMAL, blue, P_METAL), 3.0f, 1.0f, 0.0f);
+    Mover(Add(0, 1.6f, 35, 3, 0.6f, 3, NORMAL, blue, P_METAL), 3.0f, 1.3f, 2.0f);
+    Mover(Add(0, 1.6f, 39, 3, 0.6f, 3, NORMAL, blue, P_METAL), 3.0f, 1.6f, 4.0f);
+
+    plats[Add(0, 1.6f, 44, 6, 1, 4, CHECKPOINT, moss)].cp = 2;
+    Add(0, 1.6f, 54, 3, 1, 16, NORMAL, stone);
+    Add(0, 2.0f, 49, 3, 0.4f, 0.5f, KILL, red);
+    Add(0, 2.0f, 53, 3, 0.4f, 0.5f, KILL, red);
+    Add(-0.75f, 2.2f, 56.5f, 1.5f, 0.6f, 0.6f, KILL, red);
+    Add(0.75f, 2.2f, 59.5f, 1.5f, 0.6f, 0.6f, KILL, red);
+
+    plats[Add(0, 1.6f, 66, 6, 1, 6, CHECKPOINT, moss)].cp = 3;
+    Add(0, 1.6f, 77, 12, 1, 12, NORMAL, stone);
+    Add(0, 4.1f, 77, 1, 2.5f, 1, WALL, {120, 122, 128, 255}, P_METAL);
+    spinners.push_back({{0, 2.0f, 77}, 11.6f, 0.45f, 0.45f, 1.8f, 0});
+
+    plats[Add(0, 1.6f, 88, 6, 1, 6, CHECKPOINT, moss)].cp = 4;
+    Add(0, 1.6f, 101, 2.6f, 1, 16, NORMAL, wood, P_WOOD);
+    for (int i = 0; i < 3; i++) pends.push_back({{0, 8.8f, 96.0f + i * 5}, 5.8f, 0.85f, 1.0f, 2.1f, i * 2.1f, 0, 0});
+
+    plats[Add(0, 1.6f, 114, 6, 1, 6, CHECKPOINT, moss)].cp = 5;
+    Add(0, 0.6f, 119.5f, 3, 0.4f, 3, BOUNCE, pink);
+    Add(0, 8, 126.5f, 5, 1, 5, NORMAL, stone);
+    float fx[5] = {0, 1, -1, 0.5f, -0.5f};
+    for (int i = 0; i < 5; i++) Add(fx[i], 8, 131.5f + i * 3, 2, 0.5f, 2, FALLING, orange);
+
+    plats[Add(0, 8, 149, 6, 1, 6, CHECKPOINT, moss)].cp = 6;
+    Add(0, 8, 158, 8, 1, 10, NORMAL, stone);
+    Add(0, 10.8f, 163.5f, 12, 2.8f, 1, WALL, wall);
+    crates.push_back({{2, 8.6f, 156}, {}, {2, 8.6f, 156}, {0.6f, 0.6f, 0.6f}, false, {}});
+    crates.push_back({{-2, 8.6f, 159}, {}, {-2, 8.6f, 159}, {0.6f, 0.6f, 0.6f}, false, {}});
+
+    plats[Add(0, 8, 168, 8, 1, 8, CHECKPOINT, moss)].cp = 7;
+    plats[Add(0, 8, 181.5f, 3, 0.6f, 16, CONVEYOR, belt)].belt = {0, 0, -3.5f};
+    Add(0, 8.7f, 177.5f, 3, 0.7f, 0.6f, WALL, wall);
+    Add(0, 8.5f, 184, 3, 0.5f, 0.5f, KILL, red);
+
+    Add(0, 8, 194, 8, 1, 6, GOAL, gold);
+}
+
+static void SpawnDebris(Vector3 pos, float facing, Vector3 vel, const Look& lk) {
+    Matrix yaw = MatrixRotateY(facing);
+    struct Bit { Vector3 at, radii; Color c; int pat; };
+    Bit bits[] = {
+        {{0, 0.75f, 0}, {0.09f, 0.11f, 0.1f}, lk.skin, P_SKIN},       {{0, 0.33f, 0}, {0.16f, 0.2f, 0.1f}, lk.shirt, P_FABRIC},
+        {{0, 0.03f, 0}, {0.16f, 0.11f, 0.1f}, lk.pants, P_FABRIC},    {{-0.22f, 0.3f, 0}, {0.045f, 0.26f, 0.045f}, lk.skin, P_SKIN},
+        {{0.22f, 0.3f, 0}, {0.045f, 0.26f, 0.045f}, lk.skin, P_SKIN}, {{-0.09f, -0.45f, 0}, {0.065f, 0.4f, 0.065f}, lk.pants, P_FABRIC},
+        {{0.09f, -0.45f, 0}, {0.065f, 0.4f, 0.065f}, lk.pants, P_FABRIC},
+    };
+    for (auto& b : bits) {
+        Vector3 at = Vector3Add(pos, Vector3Transform(b.at, yaw));
+        Vector3 out = Vector3Normalize({b.at.x + Rand(-0.5f, 0.5f), 0.4f, Rand(-0.5f, 0.5f)});
+        Vector3 v = Vector3Add(Vector3Scale(vel, 0.4f), Vector3Scale(out, Rand(4, 9)));
+        v.y += Rand(6, 12);
+        pieces.push_back({at, v, b.radii, Vector3Normalize({Rand(-1, 1), Rand(-1, 1), Rand(-1, 1)}), 0, Rand(-10, 10), b.c, b.pat, RESPAWN_TIME});
+    }
+    Burst(pos, 20, {255, 255, 255, 255}, 6, 8, 0.05f, 0.7f, 20, true);
+}
+
+static Look MyLook() { return LookFor(client ? client->myId : 0); }
+
+static void Respawn() {
+    pl.pos = pl.spawn;
+    pl.vel = {0, 0, 0};
+    pl.grounded = false;
+    pl.tumble = 0;
+    pl.dead = 0;
+}
+
+static void Die() {
+    if (pl.dead > 0 || pl.finished) return;
+    pl.dead = RESPAWN_TIME;
+    pl.deaths++;
+    SpawnDebris(pl.pos, pl.facing, pl.vel, MyLook());
+}
+
+static void FullReset() {
+    for (auto& p : plats) { p.pos = p.base; p.vel = {0, 0, 0}; p.fallState = 0; }
+    for (auto& c : crates) { c.pos = c.spawn; c.vel = {0, 0, 0}; c.grounded = false; }
+    pieces.clear();
+    pl.checkpoint = 0;
+    pl.spawn = SpawnOn(plats[0]);
+    pl.deaths = 0;
+    pl.time = 0;
+    pl.finished = false;
+    Respawn();
+}
+
+// ---------- simulation ----------
+static void StepWorld() {
+    worldTime += DT;
+    for (auto& p : plats) {
+        if (p.kind == FALLING) {
+            if (p.fallState == 1) {
+                p.fallTimer -= DT;
+                if (p.fallTimer <= 0) { p.fallState = 2; p.fallTimer = 3.0f; p.vel = {0, 0, 0}; }
+            } else if (p.fallState == 2) {
+                p.vel.y -= G * DT;
+                p.pos.y += p.vel.y * DT;
+                p.fallTimer -= DT;
+                if (p.fallTimer <= 0) { p.fallState = 0; p.pos = p.base; p.vel = {0, 0, 0}; }
+            }
+        } else if (p.amp > 0) {
+            float s = worldTime * p.speed + p.phase;
+            p.pos = Vector3Add(p.base, Vector3Scale(p.axis, p.amp * sinf(s)));
+            p.vel = Vector3Scale(p.axis, p.amp * p.speed * cosf(s));
+        }
+    }
+    for (auto& s : spinners) s.angle = fmodf(s.omega * worldTime, 2 * PI);
+    for (auto& q : pends) {
+        q.theta = q.amp * sinf(worldTime * q.freq + q.phase);
+        q.omega = q.amp * q.freq * cosf(worldTime * q.freq + q.phase);
+    }
+}
+
+static void BuildSolids() {
+    solids.clear();
+    for (int i = 0; i < (int)plats.size(); i++) {
+        const Platform& p = plats[i];
+        if (p.pos.y < KILL_Y - 5) continue;
+        solids.push_back({p.pos, Vector3Scale(p.size, 0.5f), p.vel, p.belt, p.kind, 0, i});
+    }
+    for (int i = 0; i < (int)crates.size(); i++)
+        solids.push_back({crates[i].pos, crates[i].half, crates[i].vel, {0, 0, 0}, NORMAL, 1, i});
+}
+
+static void StartFall(int idx) {
+    Platform& p = plats[idx];
+    if (p.kind == FALLING && p.fallState == 0) { p.fallState = 1; p.fallTimer = 0.45f; }
+}
+
+static void TriggerFall(const Solid& s, bool byPlayer) {
+    if (s.src != 0) return;
+    Platform& p = plats[s.idx];
+    if (p.kind != FALLING || p.fallState != 0) return;
+    StartFall(s.idx);
+    if (byPlayer && client) client->SendTrigger(s.idx);
+}
+
+static void StepCrates() {
+    for (int k = 0; k < (int)crates.size(); k++) {
+        Crate& c = crates[k];
+        c.vel.y -= G * DT;
+        if (c.grounded) {
+            float rx = c.vel.x - c.groundVel.x, rz = c.vel.z - c.groundVel.z;
+            float l = sqrtf(rx * rx + rz * rz), dec = 0.35f * G * DT;
+            if (l <= dec) { rx = 0; rz = 0; } else { rx -= rx / l * dec; rz -= rz / l * dec; }
+            c.vel.x = c.groundVel.x + rx;
+            c.vel.z = c.groundVel.z + rz;
+        }
+        std::vector<Hit> hits;
+        c.grounded = false;
+        Vector3 d = Vector3Scale(c.vel, DT);
+        MoveAxis(c.pos, c.half, 1, d.y, 1, k, hits);
+        MoveAxis(c.pos, c.half, 0, d.x, 1, k, hits);
+        MoveAxis(c.pos, c.half, 2, d.z, 1, k, hits);
+        for (auto& h : hits) {
+            const Solid& s = solids[h.s];
+            if (h.axis == 1 && h.sign > 0) {
+                float impact = s.vel.y - c.vel.y;
+                if (s.kind == BOUNCE && impact > 3) { c.vel.y = s.vel.y + impact * 0.7f; continue; }
+                c.grounded = true;
+                c.groundVel = Vector3Add(s.vel, s.belt);
+                c.vel.y = s.vel.y;
+                TriggerFall(s, false);
+            } else if (h.axis == 1) {
+                if (c.vel.y > s.vel.y) c.vel.y = s.vel.y;
+            } else {
+                float& v = Comp(c.vel, h.axis);
+                float sv = CompC(s.vel, h.axis);
+                if ((v - sv) * (-h.sign) > 0) v = sv;
+            }
+        }
+        if (c.pos.y < KILL_Y) { c.pos = c.spawn; c.vel = {0, 0, 0}; }
+        for (auto& s : solids) if (s.src == 1 && s.idx == k) { s.c = c.pos; s.vel = c.vel; }
+    }
+}
+
+static void Fling(Vector3 n, Vector3 hitVel, float power) {
+    if (pl.tumble > 0.6f) return;
+    Vector3 v = Vector3Add(Vector3Scale(hitVel, power), Vector3Scale(n, 9));
+    pl.vel = {v.x, 15, v.z};
+    pl.grounded = false;
+    pl.tumble = 1.0f;
+    pl.tumbleAxis = Vector3Normalize({n.z + 0.01f, 0, -n.x});
+    Burst(pl.pos, 10, {255, 220, 140, 255}, 5, 5, 0.04f, 0.4f, 10, true);
+}
+
+static void CollideSpinners() {
+    for (auto& s : spinners) {
+        if (fabsf(pl.pos.y - s.c.y) >= pl.half.y + s.height * 0.5f) continue;
+        Vector3 u = {cosf(s.angle), 0, sinf(s.angle)}, w = {-sinf(s.angle), 0, cosf(s.angle)};
+        float dx = pl.pos.x - s.c.x, dz = pl.pos.z - s.c.z;
+        float lx = dx * u.x + dz * u.z, lz = dx * w.x + dz * w.z;
+        float cx = Clamp(lx, -s.len / 2, s.len / 2), cz = Clamp(lz, -s.thick / 2, s.thick / 2);
+        float ex = lx - cx, ez = lz - cz, dist = sqrtf(ex * ex + ez * ez), r = pl.half.x;
+        if (dist >= r) continue;
+        float nx, nz, pen;
+        if (dist > 1e-5f) { nx = ex / dist; nz = ez / dist; pen = r - dist; }
+        else { nx = 0; nz = lz >= 0 ? 1.0f : -1.0f; pen = r + s.thick / 2 - fabsf(lz); }
+        Vector3 n = {nx * u.x + nz * w.x, 0, nx * u.z + nz * w.z};
+        pl.pos.x += n.x * pen;
+        pl.pos.z += n.z * pen;
+        float px = cx * u.x + cz * w.x, pz = cx * u.z + cz * w.z;
+        Fling(n, {-s.omega * pz, 0, s.omega * px}, 1.8f);
+    }
+}
+
+static void CollidePendulums() {
+    for (auto& q : pends) {
+        Vector3 b = BobPos(q);
+        Vector3 mn = Vector3Subtract(pl.pos, pl.half), mx = Vector3Add(pl.pos, pl.half);
+        Vector3 cp = {Clamp(b.x, mn.x, mx.x), Clamp(b.y, mn.y, mx.y), Clamp(b.z, mn.z, mx.z)};
+        Vector3 d = Vector3Subtract(cp, b);
+        float dist = Vector3Length(d);
+        if (dist >= q.radius) continue;
+        Vector3 n = dist > 1e-4f ? Vector3Scale(d, 1.0f / dist) : Vector3Normalize(Vector3Subtract(pl.pos, b));
+        pl.pos = Vector3Add(pl.pos, Vector3Scale(n, q.radius - dist));
+        Fling(Vector3Normalize({n.x, 0, n.z + 1e-4f}), BobVel(q), 1.6f);
+    }
+}
+
+static void StepPlayer(Vector3 wish, bool jumpHeld) {
+    bool control = pl.tumble <= 0;
+    Vector3 ref = pl.grounded ? pl.groundVel : Vector3{0, 0, 0};
+    float rx = pl.vel.x - ref.x, rz = pl.vel.z - ref.z;
+    bool input = wish.x != 0 || wish.z != 0;
+
+    float accel = 0, tx = 0, tz = 0;
+    if (control && (pl.grounded || input)) { accel = ACCEL; tx = wish.x * WALK; tz = wish.z * WALK; }
+    else if (control) accel = 20.0f;
+    else if (pl.grounded) accel = 30.0f;
+    float dx = tx - rx, dz = tz - rz, l = sqrtf(dx * dx + dz * dz), m = accel * DT;
+    if (l <= m) { rx = tx; rz = tz; } else if (l > 0) { rx += dx / l * m; rz += dz / l * m; }
+    pl.vel.x = ref.x + rx;
+    pl.vel.z = ref.z + rz;
+    pl.vel.y -= G * DT;
+
+    if (control && (pl.jumpBuf > 0 || jumpHeld) && pl.coyote > 0) {
+        pl.vel.y = JUMP + fmaxf(ref.y, 0.0f);
+        pl.jumpBuf = 0;
+        pl.coyote = 0;
+        Burst(Vector3Subtract(pl.pos, {0, pl.half.y, 0}), 6, {200, 196, 190, 255}, 2.5f, 1.5f, 0.05f, 0.35f, 0);
+    }
+
+    std::vector<Hit> hits;
+    Vector3 d = Vector3Scale(pl.vel, DT);
+    bool wasGrounded = pl.grounded;
+    float fallSpeed = -pl.vel.y;
+    pl.grounded = false;
+    MoveAxis(pl.pos, pl.half, 1, d.y, -1, -1, hits);
+    MoveAxis(pl.pos, pl.half, 0, d.x, -1, -1, hits);
+    MoveAxis(pl.pos, pl.half, 2, d.z, -1, -1, hits);
+
+    for (auto& h : hits) {
+        const Solid& s = solids[h.s];
+        if (s.kind == KILL) { Die(); return; }
+        if (h.axis == 1 && h.sign > 0) {
+            if (s.kind == BOUNCE) {
+                float impact = s.vel.y - pl.vel.y;
+                pl.vel.y = s.vel.y + fmaxf(impact * 0.8f, BOUNCE_LAUNCH);
+                Burst(Vector3Subtract(pl.pos, {0, pl.half.y, 0}), 16, {255, 120, 220, 255}, 5, 6, 0.045f, 0.6f, 20, true);
+                continue;
+            }
+            pl.grounded = true;
+            pl.groundVel = Vector3Add(s.vel, s.belt);
+            pl.groundSrc = s.src;
+            pl.groundIdx = s.idx;
+            pl.vel.y = s.vel.y;
+            TriggerFall(s, true);
+        } else if (h.axis == 1) {
+            if (pl.vel.y > s.vel.y) pl.vel.y = s.vel.y;
+        } else {
+            float& pv = Comp(pl.vel, h.axis);
+            if (s.src == 1) {
+                float& cv = Comp(crates[s.idx].vel, h.axis);
+                if ((pv - cv) * (-h.sign) > 0) {
+                    float v = (PLAYER_MASS * pv + CRATE_MASS * cv) / (PLAYER_MASS + CRATE_MASS);
+                    pv = v;
+                    cv = v;
+                }
+            } else {
+                float sv = CompC(s.vel, h.axis);
+                if ((pv - sv) * (-h.sign) > 0) pv = sv;
+            }
+        }
+    }
+    if (pl.grounded && !wasGrounded && fallSpeed > 20)
+        Burst(Vector3Subtract(pl.pos, {0, pl.half.y, 0}), 10, {200, 196, 190, 255}, 3.5f, 1.5f, 0.06f, 0.45f, 0);
+
+    if (pl.grounded) pl.coyote = 0.08f; else pl.coyote -= DT;
+    pl.jumpBuf -= DT;
+
+    if (pl.grounded && pl.groundSrc == 0) {
+        Platform& g = plats[pl.groundIdx];
+        if (g.kind == CHECKPOINT && g.cp > pl.checkpoint) {
+            pl.checkpoint = g.cp;
+            pl.spawn = SpawnOn(g);
+            Toast("Checkpoint!");
+            Burst(SpawnOn(g), 40, {90, 255, 140, 255}, 5, 10, 0.045f, 1.0f, 18, true);
+        }
+        if (g.kind == GOAL && !pl.finished) {
+            pl.finished = true;
+            Color cs[] = {{255, 210, 60, 255}, {255, 90, 120, 255}, {90, 200, 255, 255}, {140, 255, 120, 255}};
+            for (auto c : cs) Burst(Vector3Add(pl.pos, {0, 1, 0}), 30, c, 7, 14, 0.05f, 1.8f, 16, true);
+        }
+    }
+
+    CollideSpinners();
+    CollidePendulums();
+    if (pl.pos.y < KILL_Y) Die();
+}
+
+static void UpdateEffects(float dt) {
+    for (auto& p : particles) {
+        p.vel.y -= p.gravity * dt;
+        p.vel = Vector3Scale(p.vel, 1.0f - 1.5f * dt);
+        p.pos = Vector3Add(p.pos, Vector3Scale(p.vel, dt));
+        p.life -= dt;
+    }
+    for (size_t i = 0; i < particles.size();) {
+        if (particles[i].life <= 0) { particles[i] = particles.back(); particles.pop_back(); } else i++;
+    }
+    for (auto& q : pieces) {
+        q.life -= dt;
+        q.vel.y -= G * 0.5f * dt;
+        q.pos = Vector3Add(q.pos, Vector3Scale(q.vel, dt));
+        q.ang += q.spin * dt;
+        for (auto& s : solids) {
+            float r = fminf(q.radii.x, q.radii.z);
+            if (fabsf(q.pos.x - s.c.x) > s.h.x || fabsf(q.pos.z - s.c.z) > s.h.z) continue;
+            float top = s.c.y + s.h.y;
+            if (q.pos.y - r < top && q.pos.y > s.c.y && q.vel.y < 0) {
+                q.pos.y = top + r;
+                q.vel.y *= -0.3f;
+                q.vel.x *= 0.7f;
+                q.vel.z *= 0.7f;
+                q.spin *= 0.6f;
+            }
+        }
+    }
+    for (size_t i = 0; i < pieces.size();) {
+        if (pieces[i].life <= 0) { pieces[i] = pieces.back(); pieces.pop_back(); } else i++;
+    }
+}
+
+// =====================================================================
+//                              SHADERS
+// =====================================================================
+
+static const char* LIT_VS = R"(#version 330
+in vec3 vertexPosition;
+in vec3 vertexNormal;
+uniform mat4 mvp;
+uniform mat4 matModel;
+uniform mat4 matNormal;
+uniform float taper;
+out vec3 fragPos;
+out vec3 fragNormal;
+out vec3 localPos;
+out vec3 localNormal;
+void main() {
+    vec3 p = vertexPosition;
+    vec3 n = vertexNormal;
+    if (taper != 1.0) { p.xz *= mix(1.0, taper, p.y + 0.5); n = normalize(vec3(n.x, 1.0 - taper, n.z)); }
+    fragPos = vec3(matModel * vec4(p, 1.0));
+    fragNormal = normalize(vec3(matNormal * vec4(n, 0.0)));
+    localPos = p;
+    localNormal = n;
+    gl_Position = mvp * vec4(p, 1.0);
+})";
+
+static const char* LIT_FS = R"(#version 330
+in vec3 fragPos;
+in vec3 fragNormal;
+in vec3 localPos;
+in vec3 localNormal;
+uniform vec4 colDiffuse;
+uniform vec3 viewPos;
+uniform vec3 lightDir;
+uniform vec3 objSize;
+uniform int pattern;
+uniform int isBox;
+uniform float time;
+uniform mat4 lightVP;
+uniform sampler2D shadowMap;
+uniform int useShadow;
+uniform float shadowTexel;
+uniform mat4 matNormal;
+out vec4 finalColor;
+const float PI = 3.14159265;
+
+float hash3(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float noise(vec3 x) {
+    vec3 i = floor(x), f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash3(i), hash3(i + vec3(1, 0, 0)), f.x), mix(hash3(i + vec3(0, 1, 0)), hash3(i + vec3(1, 1, 0)), f.x), f.y),
+               mix(mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), f.x), mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p) {
+    float a = 0.5, s = 0.0;
+    for (int i = 0; i < 4; i++) { s += a * noise(p); p = p * 2.03 + vec3(1.7, 9.2, 3.1); a *= 0.5; }
+    return s;
+}
+
+vec3 skyBase(vec3 d) {
+    vec3 zen = vec3(0.05, 0.16, 0.52), hor = vec3(0.42, 0.58, 0.80);
+    vec3 c = mix(hor, zen, pow(clamp(d.y, 0.0, 1.0), 0.45));
+    c = mix(c, vec3(0.55, 0.26, 0.14), smoothstep(0.0, 0.3, -d.y));
+    float s = max(dot(d, -lightDir), 0.0);
+    c += vec3(1.0, 0.62, 0.32) * pow(s, 6.0) * 0.55 + vec3(1.0, 0.85, 0.6) * pow(s, 48.0) * 1.2;
+    return c * 1.15;
+}
+vec3 sky(vec3 d) {
+    float s = max(dot(d, -lightDir), 0.0);
+    return skyBase(d) + vec3(1.0, 0.9, 0.75) * smoothstep(0.99955, 0.9998, s) * 80.0;
+}
+
+const vec2 DISK[12] = vec2[](vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696, 0.457), vec2(-0.203, 0.621),
+    vec2(0.962, -0.195), vec2(0.473, -0.480), vec2(0.519, 0.767), vec2(0.185, -0.893), vec2(0.507, 0.064),
+    vec2(0.896, 0.412), vec2(-0.322, -0.933), vec2(-0.792, -0.598));
+
+float shadowAt(vec3 gn, float ndl) {
+    vec4 p = lightVP * vec4(fragPos + gn * 0.03, 1.0);
+    vec3 q = p.xyz / p.w * 0.5 + 0.5;
+    if (q.x < 0.0 || q.x > 1.0 || q.y < 0.0 || q.y > 1.0 || q.z > 1.0) return 1.0;
+    float bias = 0.0002 + 0.0006 * (1.0 - ndl);
+    float a = hash3(fragPos * 13.0) * 6.2831;
+    mat2 rot = mat2(cos(a), -sin(a), sin(a), cos(a));
+    float lit = 0.0;
+    for (int i = 0; i < 12; i++) lit += (q.z - bias > texture(shadowMap, q.xy + rot * DISK[i] * (2.2 * shadowTexel)).r) ? 0.0 : 1.0;
+    return lit / 12.0;
+}
+
+void main() {
+    vec3 V = normalize(viewPos - fragPos);
+    if (pattern == 3) { finalColor = vec4(sky(-V), 1.0); return; }
+    vec3 gn = normalize(fragNormal);
+    if (pattern == 4) {
+        float w = max(0.0, (dot(gn, -lightDir) + 0.6) / 1.6);
+        vec3 c = mix(vec3(0.45, 0.52, 0.66), vec3(2.3, 2.1, 1.9), w);
+        float dist = length(viewPos - fragPos);
+        finalColor = vec4(mix(c, skyBase(-V), clamp(dist / 700.0, 0.0, 0.75)), 1.0);
+        return;
+    }
+
+    vec3 base = pow(colDiffuse.rgb, vec3(2.2));
+    vec3 lp = localPos * objSize;
+    vec3 n = gn;
+    float edgeAO = 1.0;
+    if (isBox == 1) {   // rounded edges: tilt the normal near each edge
+        vec3 d = objSize * 0.5 - abs(lp);
+        vec3 an = abs(localNormal), sg = sign(localPos), nb = localNormal;
+        float r = 0.035;
+        if (an.x < 0.5 && d.x < r) nb.x += sg.x * (1.0 - d.x / r) * 0.9;
+        if (an.y < 0.5 && d.y < r) nb.y += sg.y * (1.0 - d.y / r) * 0.9;
+        if (an.z < 0.5 && d.z < r) nb.z += sg.z * (1.0 - d.z / r) * 0.9;
+        n = normalize((matNormal * vec4(normalize(nb), 0.0)).xyz);
+        float e = an.x > 0.5 ? min(d.y, d.z) : (an.y > 0.5 ? min(d.x, d.z) : min(d.x, d.y));
+        edgeAO = mix(0.82, 1.0, smoothstep(0.0, 0.08, e));
+    }
+
+    vec3 albedo = base, emit = vec3(0.0);
+    float rough = 0.6, metal = 0.0, sss = 0.0, bump = 0.0, h = 0.0;
+    if (pattern == 0) {
+        float f = fbm(lp * 2.5), g = fbm(lp * 14.0);
+        albedo = base * (0.7 + 0.4 * f) * (0.9 + 0.15 * g);
+        rough = 0.85; h = g * 0.6 + f * 0.4; bump = 0.006;
+    } else if (pattern == 13) {
+        float f = fbm(lp * 2.5), g = fbm(lp * 14.0);
+        albedo = vec3(0.17, 0.165, 0.16) * (0.7 + 0.5 * f);
+        rough = 0.85; h = g; bump = 0.006;
+        float moss = smoothstep(0.55, 0.85, gn.y) * smoothstep(0.2, 0.4, fbm(lp * 1.3) + 0.3);
+        float blades = fbm(lp * vec3(60.0, 4.0, 60.0));
+        albedo = mix(albedo, base * (0.5 + 0.8 * blades), moss);
+        rough = mix(rough, 0.75, moss); h = mix(h, blades, moss);
+    } else if (pattern == 10) {
+        float b = fbm(lp * vec3(2.0, 60.0, 2.0));
+        metal = 0.85; rough = 0.28 + 0.18 * b; h = b; bump = 0.0015;
+    } else if (pattern == 11) {
+        bool alongZ = objSize.z >= objSize.x;
+        float along = alongZ ? lp.z : lp.x, across = alongZ ? lp.x : lp.z;
+        float id = floor(along / 0.24), fr = fract(along / 0.24);
+        float grain = fbm(vec3(across * 1.5, lp.y * 6.0, id * 7.0 + along * 12.0));
+        float rings = sin(across * 3.0 + grain * 6.0 + id * 3.0) * 0.5 + 0.5;
+        float groove = smoothstep(0.0, 0.05, fr) * smoothstep(1.0, 0.95, fr);
+        albedo = base * (0.6 + 0.35 * rings + 0.3 * (hash3(vec3(id, 1.0, 2.0)) - 0.5)) * mix(0.35, 1.0, groove);
+        rough = 0.65; h = rings * 0.3 + groove; bump = 0.004;
+    } else if (pattern == 12) {
+        float g = fbm(lp * 30.0);
+        albedo = base * (0.85 + 0.2 * g); rough = 0.9; h = g; bump = 0.002;
+    } else if (pattern == 14) {
+        albedo = vec3(1.0, 0.76, 0.33); metal = 1.0; rough = 0.22 + 0.1 * fbm(lp * 8.0);
+    } else if (pattern == 5) {
+        rough = 0.4;
+    } else if (pattern == 6) {
+        float p = fbm(lp * 90.0);
+        albedo = base * (0.94 + 0.1 * p); rough = 0.48; sss = 1.0; h = p; bump = 0.0006;
+    } else if (pattern == 7) {
+        float fine = fbm(lp * 140.0);
+        albedo = base * (0.88 + 0.12 * fine) * (0.92 + 0.16 * fbm(lp * 18.0));
+        rough = 0.92; h = fine; bump = 0.00025;
+    } else if (pattern == 8) {
+        float s = fbm(vec3(lp.x * 320.0, lp.y * 25.0, lp.z * 320.0));
+        albedo = base * (0.6 + 0.8 * s); rough = 0.55; h = s; bump = 0.0006;
+    } else if (pattern == 9) {
+        rough = 0.05;
+    } else if (pattern == 15) {
+        float f = fbm(lp * 0.08), g = fbm(lp * 0.9);
+        float strata = 0.5 + 0.5 * sin(lp.y * 0.6 + f * 6.0);
+        albedo = base * (0.55 + 0.5 * f) * (0.8 + 0.3 * g) * (0.85 + 0.2 * strata);
+        rough = 0.92; h = f * 0.7 + g * 0.3; bump = 2.5;
+    } else if (pattern == 1) {
+        vec3 wp = fragPos;
+        float a = fbm(vec3(wp.xz * 0.05, time * 0.03));
+        float b = fbm(vec3(wp.xz * 0.22 + a * 2.0, time * 0.05));
+        float crack = 1.0 - smoothstep(0.0, 0.025, abs(b - 0.5));
+        float heat = smoothstep(0.5, 0.8, a);
+        albedo = vec3(0.03, 0.022, 0.02); rough = 0.85;
+        emit = vec3(7.0, 1.6, 0.25) * (crack * 0.7 + heat * heat * 0.35) + vec3(0.12, 0.02, 0.004);
+        h = -crack; bump = 0.6;
+    } else if (pattern == 2) {
+        emit = base * 5.0 * (0.85 + 0.15 * sin(time * 5.0)); albedo = base * 0.2; rough = 0.3;
+    } else if (pattern == 16) {
+        emit = base * 3.0; albedo = base * 0.2;
+    }
+
+    if (bump > 0.0) {   // surface detail from the height pattern
+        vec3 dpdx = dFdx(fragPos), dpdy = dFdy(fragPos);
+        float hh = h * bump;
+        float dhdx = dFdx(hh), dhdy = dFdy(hh);
+        vec3 r1 = cross(dpdy, n), r2 = cross(n, dpdx);
+        float det = dot(dpdx, r1);
+        vec3 nn = normalize(abs(det) * n - sign(det) * (dhdx * r1 + dhdy * r2));
+        if (!any(isnan(nn))) n = nn;
+    }
+
+    vec3 L = -lightDir;
+    float NdL = max(dot(n, L), 0.0), NdV = max(dot(n, V), 1e-3);
+    vec3 H = normalize(L + V);
+    float NdH = max(dot(n, H), 0.0), VdH = max(dot(V, H), 0.0);
+    float gndl = dot(gn, L);
+    float sh = useShadow == 1 ? (gndl > 0.0 ? shadowAt(gn, gndl) : 0.0) : 1.0;
+
+    float a = max(rough * rough, 0.002), a2 = a * a;
+    float dd = NdH * NdH * (a2 - 1.0) + 1.0;
+    float D = a2 / (PI * dd * dd);
+    float k = (rough + 1.0) * (rough + 1.0) / 8.0;
+    float Gs = (NdV / (NdV * (1.0 - k) + k)) * (NdL / (NdL * (1.0 - k) + k));
+    vec3 F0 = mix(vec3(0.04), albedo, metal);
+    vec3 F = F0 + (1.0 - F0) * pow(1.0 - VdH, 5.0);
+    vec3 spec = D * Gs * F / (4.0 * NdV * max(NdL, 1e-3) + 1e-4);
+    vec3 kd = (1.0 - F) * (1.0 - metal);
+    vec3 sunCol = vec3(1.0, 0.88, 0.72) * 5.0;
+    vec3 direct = (kd * albedo / PI + spec) * sunCol * NdL * sh;
+    if (sss > 0.0) {
+        float wrap = max(0.0, (dot(n, L) + 0.45) / 1.45);
+        direct += albedo * vec3(1.0, 0.35, 0.22) * sunCol / PI * max(wrap - NdL, 0.0) * 0.6 * mix(0.4, 1.0, sh);
+    }
+    vec3 irr = mix(vec3(0.55, 0.22, 0.10), vec3(0.42, 0.56, 0.85), smoothstep(-1.0, 1.0, n.y));
+    vec3 Fr = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdV, 5.0);
+    vec3 env = mix(skyBase(reflect(-V, n)), irr, clamp(rough * 1.2, 0.0, 1.0));
+    vec3 ambient = (1.0 - Fr) * (1.0 - metal) * albedo * irr + Fr * env;
+    vec3 c = direct + ambient * edgeAO + emit;
+
+    float dist = length(viewPos - fragPos);
+    float fogAmt = 1.0 - exp(-max(dist - 30.0, 0.0) * 0.0026);
+    finalColor = vec4(mix(c, skyBase(-V), fogAmt), 1.0);
+})";
+
+static const char* DEPTH_VS = R"(#version 330
+in vec3 vertexPosition;
+uniform mat4 mvp;
+uniform float taper;
+void main() {
+    vec3 p = vertexPosition;
+    if (taper != 1.0) p.xz *= mix(1.0, taper, p.y + 0.5);
+    gl_Position = mvp * vec4(p, 1.0);
+})";
+static const char* DEPTH_FS = R"(#version 330
+out vec4 finalColor;
+void main() { finalColor = vec4(1.0); })";
+
+static const char* POST_VS = R"(#version 330
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+uniform mat4 mvp;
+out vec2 uv;
+void main() { uv = vertexTexCoord; gl_Position = mvp * vec4(vertexPosition, 1.0); })";
+
+static const char* SSAO_FS = R"(#version 330
+in vec2 uv;
+out vec4 o;
+uniform sampler2D texture0;
+uniform vec2 proj;
+uniform vec2 clip;
+float linZ(float d) { float z = d * 2.0 - 1.0; return 2.0 * clip.x * clip.y / (clip.y + clip.x - z * (clip.y - clip.x)); }
+vec3 viewPos(vec2 t) { float z = linZ(texture(texture0, t).r); return vec3((t * 2.0 - 1.0) * proj * z, -z); }
+float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+void main() {
+    float d = texture(texture0, uv).r;
+    if (d >= 0.99999) { o = vec4(1.0); return; }
+    vec3 P = viewPos(uv);
+    vec3 N = normalize(cross(dFdx(P), dFdy(P)));
+    float a = hash(gl_FragCoord.xy) * 6.2831;
+    vec3 rnd = vec3(cos(a), sin(a), 0.0);
+    vec3 T = normalize(rnd - N * dot(rnd, N)), B = cross(N, T);
+    float radius = 0.7, occ = 0.0;
+    for (int i = 0; i < 16; i++) {
+        float fi = float(i) + 0.5, r = fi / 16.0, th = fi * 2.39996;
+        vec3 kv = vec3(cos(th) * r, sin(th) * r, sqrt(max(0.0, 1.0 - r * r)));
+        float sc = mix(0.15, 1.0, r * r);
+        vec3 S = P + (T * kv.x + B * kv.y + N * kv.z) * radius * sc;
+        vec2 st = (S.xy / -S.z) / proj * 0.5 + 0.5;
+        if (st.x < 0.0 || st.x > 1.0 || st.y < 0.0 || st.y > 1.0) continue;
+        float sz = -linZ(texture(texture0, st).r);
+        float range = smoothstep(0.0, 1.0, radius / abs(P.z - sz));
+        occ += (sz >= S.z + 0.03 ? 1.0 : 0.0) * range;
+    }
+    o = vec4(vec3(1.0 - occ / 16.0), 1.0);
+})";
+
+static const char* DOWN_FS = R"(#version 330
+in vec2 uv;
+out vec4 o;
+uniform sampler2D texture0;
+uniform vec2 texel;
+uniform int prefilter;
+void main() {
+    vec3 c = texture(texture0, uv).rgb * 0.5;
+    c += (texture(texture0, uv + texel * vec2(-1, -1)).rgb + texture(texture0, uv + texel * vec2(1, -1)).rgb +
+          texture(texture0, uv + texel * vec2(-1, 1)).rgb + texture(texture0, uv + texel * vec2(1, 1)).rgb) * 0.125;
+    if (prefilter == 1) {
+        float br = max(c.r, max(c.g, c.b));
+        float soft = clamp(br - 1.2 + 0.6, 0.0, 1.2);
+        soft = soft * soft / 2.4;
+        c *= max(soft, br - 1.2) / max(br, 1e-4);
+        c = min(c, vec3(40.0));
+    }
+    o = vec4(c, 1.0);
+})";
+
+static const char* UP_FS = R"(#version 330
+in vec2 uv;
+out vec4 o;
+uniform sampler2D texture0;
+uniform vec2 texel;
+void main() {
+    vec3 c = texture(texture0, uv).rgb * 4.0;
+    c += (texture(texture0, uv + texel * vec2(-1, 0)).rgb + texture(texture0, uv + texel * vec2(1, 0)).rgb +
+          texture(texture0, uv + texel * vec2(0, -1)).rgb + texture(texture0, uv + texel * vec2(0, 1)).rgb) * 2.0;
+    c += texture(texture0, uv + texel * vec2(-1, -1)).rgb + texture(texture0, uv + texel * vec2(1, -1)).rgb +
+         texture(texture0, uv + texel * vec2(-1, 1)).rgb + texture(texture0, uv + texel * vec2(1, 1)).rgb;
+    o = vec4(c / 16.0, 1.0);
+})";
+
+static const char* COMPOSITE_FS = R"(#version 330
+in vec2 uv;
+out vec4 o;
+uniform sampler2D texture0;
+uniform sampler2D aoTex;
+uniform sampler2D bloomTex;
+uniform sampler2D depthTex;
+uniform vec2 aoTexel;
+uniform vec2 sunPos;
+uniform float sunVis;
+uniform float time;
+uniform vec2 res;
+uniform int aoOn;
+uniform int film;
+uniform float bloomAmt;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+void main() {
+    vec3 c = texture(texture0, uv).rgb;
+    if (aoOn == 1) {
+        float ao = 0.0;
+        for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) ao += texture(aoTex, uv + vec2(x, y) * aoTexel * 1.5).r;
+        c *= mix(1.0, ao / 9.0, 0.9);
+    }
+    if (sunVis > 0.0) {   // light shafts through gaps around the sun
+        vec2 dir = (uv - sunPos) / 40.0;
+        vec2 tc = uv - dir * hash(uv * res + time);
+        float decay = 1.0, illum = 0.0;
+        for (int i = 0; i < 40; i++) {
+            tc -= dir;
+            illum += (texture(depthTex, tc).r >= 0.99999 ? 1.0 : 0.0) * decay;
+            decay *= 0.965;
+        }
+        c += vec3(1.0, 0.8, 0.55) * illum / 40.0 * 0.9 * sunVis;
+    }
+    c += texture(bloomTex, uv).rgb * bloomAmt;
+    c = aces(c * 0.85);
+    c = pow(c, vec3(1.0 / 2.2));
+    c = c * vec3(1.03, 1.0, 0.96) + vec3(-0.01, 0.0, 0.02) * (1.0 - c);
+    if (film == 1) {
+        vec2 q = uv - 0.5;
+        c *= 1.0 - dot(q, q) * 0.6;
+        c += (hash(uv * res + fract(time)) - 0.5) * 0.02;
+    }
+    o = vec4(c, 1.0);
+})";
+
+static const char* FXAA_FS = R"(#version 330
+in vec2 uv;
+out vec4 o;
+uniform sampler2D texture0;
+uniform vec2 rcp;
+void main() {
+    vec3 luma = vec3(0.299, 0.587, 0.114);
+    vec3 nw = texture(texture0, uv + vec2(-1, -1) * rcp).rgb, ne = texture(texture0, uv + vec2(1, -1) * rcp).rgb;
+    vec3 sw = texture(texture0, uv + vec2(-1, 1) * rcp).rgb, se = texture(texture0, uv + vec2(1, 1) * rcp).rgb;
+    vec3 m = texture(texture0, uv).rgb;
+    float lNW = dot(nw, luma), lNE = dot(ne, luma), lSW = dot(sw, luma), lSE = dot(se, luma), lM = dot(m, luma);
+    float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE))), lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+    vec2 dir = vec2(-((lNW + lNE) - (lSW + lSE)), (lNW + lSW) - (lNE + lSE));
+    float reduce = max((lNW + lNE + lSW + lSE) * 0.03125, 1.0 / 128.0);
+    float rmin = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+    dir = clamp(dir * rmin, vec2(-8.0), vec2(8.0)) * rcp;
+    vec3 A = 0.5 * (texture(texture0, uv + dir * (1.0 / 3.0 - 0.5)).rgb + texture(texture0, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
+    vec3 B = A * 0.5 + 0.25 * (texture(texture0, uv - dir * 0.5).rgb + texture(texture0, uv + dir * 0.5).rgb);
+    float lB = dot(B, luma);
+    o = vec4((lB < lMin || lB > lMax) ? A : B, 1.0);
+})";
+
+// =====================================================================
+//                         RENDERING HELPERS
+// =====================================================================
+
+static Shader lit, depthSh;
+static Model cube, sphere, tube;
+static int locSize, locPattern, locIsBox, locTaperLit, locTaperDepth;
+static bool depthPass = false;
+
+struct RT { RenderTexture2D rt{}; int w = 0, h = 0; };
+
+static RT MakeRT(int w, int h, bool hdr, bool withDepth) {
+    RT r;
+    r.w = w; r.h = h;
+    r.rt.id = rlLoadFramebuffer();
+    rlEnableFramebuffer(r.rt.id);
+    int fmt = hdr ? PIXELFORMAT_UNCOMPRESSED_R16G16B16A16 : PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+    r.rt.texture = {rlLoadTexture(nullptr, w, h, fmt, 1), w, h, 1, fmt};
+    rlFramebufferAttach(r.rt.id, r.rt.texture.id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
+    if (withDepth) {
+        r.rt.depth = {rlLoadTextureDepth(w, h, false), w, h, 1, 19};
+        rlFramebufferAttach(r.rt.id, r.rt.depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+    }
+    rlFramebufferComplete(r.rt.id);
+    rlDisableFramebuffer();
+    rlTextureParameters(r.rt.texture.id, RL_TEXTURE_MIN_FILTER, RL_TEXTURE_FILTER_LINEAR);
+    rlTextureParameters(r.rt.texture.id, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_LINEAR);
+    rlTextureParameters(r.rt.texture.id, RL_TEXTURE_WRAP_S, RL_TEXTURE_WRAP_CLAMP);
+    rlTextureParameters(r.rt.texture.id, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+    return r;
+}
+
+static void FreeRT(RT& r) {
+    if (!r.rt.id) return;
+    rlUnloadTexture(r.rt.texture.id);
+    if (r.rt.depth.id) rlUnloadTexture(r.rt.depth.id);
+    rlUnloadFramebuffer(r.rt.id);
+    r = RT();
+}
+
+static void Blit(Texture2D src, RT& dst) {
+    DrawTexturePro(src, {0, 0, (float)src.width, -(float)src.height}, {0, 0, (float)dst.w, (float)dst.h}, {0, 0}, 0, WHITE);
+}
+
+static Mesh MakeTube(int slices) {
+    Mesh m = {};
+    m.vertexCount = (slices + 1) * 2;
+    m.triangleCount = slices * 2;
+    m.vertices = (float*)MemAlloc(m.vertexCount * 3 * sizeof(float));
+    m.normals = (float*)MemAlloc(m.vertexCount * 3 * sizeof(float));
+    m.indices = (unsigned short*)MemAlloc(m.triangleCount * 3 * sizeof(unsigned short));
+    for (int i = 0; i <= slices; i++) {
+        float a = 2 * PI * i / slices, x = cosf(a), z = sinf(a);
+        for (int j = 0; j < 2; j++) {
+            int v = i * 2 + j;
+            m.vertices[v * 3] = x; m.vertices[v * 3 + 1] = j ? 0.5f : -0.5f; m.vertices[v * 3 + 2] = z;
+            m.normals[v * 3] = x; m.normals[v * 3 + 1] = 0; m.normals[v * 3 + 2] = z;
+        }
+    }
+    int t = 0;
+    for (int i = 0; i < slices; i++) {
+        unsigned short a = i * 2, b = i * 2 + 1, c = i * 2 + 2, d = i * 2 + 3;
+        m.indices[t++] = a; m.indices[t++] = b; m.indices[t++] = c;
+        m.indices[t++] = c; m.indices[t++] = b; m.indices[t++] = d;
+    }
+    UploadMesh(&m, false);
+    return m;
+}
+
+static void SetPassShader() {
+    Shader s = depthPass ? depthSh : lit;
+    cube.materials[0].shader = s;
+    sphere.materials[0].shader = s;
+    tube.materials[0].shader = s;
+}
+
+static void DrawPart(Model& mdl, Matrix m, Vector3 size, Color c, int pattern, int isBox, float taper = 1.0f) {
+    if (depthPass) {
+        if (pattern == P_SKY || pattern == P_CLOUD) return;
+        SetShaderValue(depthSh, locTaperDepth, &taper, SHADER_UNIFORM_FLOAT);
+    } else {
+        SetShaderValue(lit, locSize, &size, SHADER_UNIFORM_VEC3);
+        SetShaderValue(lit, locPattern, &pattern, SHADER_UNIFORM_INT);
+        SetShaderValue(lit, locIsBox, &isBox, SHADER_UNIFORM_INT);
+        SetShaderValue(lit, locTaperLit, &taper, SHADER_UNIFORM_FLOAT);
+    }
+    Model t = mdl;
+    t.transform = m;
+    DrawModel(t, {0, 0, 0}, 1.0f, c);
+}
+
+static void Box(Vector3 pos, Vector3 size, Color c, float yaw = 0, int pattern = P_CONCRETE) {
+    Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(size.x, size.y, size.z), MatrixRotateY(yaw)), MatrixTranslate(pos.x, pos.y, pos.z));
+    DrawPart(cube, m, size, c, pattern, 1);
+}
+
+static void Ellipsoid(Vector3 pos, Vector3 radii, Color c, int pattern, Matrix rot = MatrixIdentity()) {
+    Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(radii.x, radii.y, radii.z), rot), MatrixTranslate(pos.x, pos.y, pos.z));
+    DrawPart(sphere, m, radii, c, pattern, 0);
+}
+
+// A limb segment: rounded at both ends, radius ra at a narrowing to rb at b.
+static void Capsule(Vector3 a, Vector3 b, float ra, float rb, Color c, int pattern) {
+    Ellipsoid(a, {ra, ra, ra}, c, pattern);
+    Ellipsoid(b, {rb, rb, rb}, c, pattern);
+    Vector3 d = Vector3Subtract(b, a);
+    float len = Vector3Length(d);
+    if (len < 1e-4f) return;
+    Vector3 Y = Vector3Scale(d, 1.0f / len);
+    Vector3 helper = fabsf(Y.y) < 0.99f ? Vector3{0, 1, 0} : Vector3{1, 0, 0};
+    Vector3 X = Vector3Normalize(Vector3CrossProduct(helper, Y));
+    Vector3 Z = Vector3CrossProduct(X, Y);
+    Vector3 mid = Vector3Scale(Vector3Add(a, b), 0.5f);
+    Matrix m = {};
+    m.m0 = X.x * ra; m.m1 = X.y * ra; m.m2 = X.z * ra;
+    m.m4 = Y.x * len; m.m5 = Y.y * len; m.m6 = Y.z * len;
+    m.m8 = Z.x * ra; m.m9 = Z.y * ra; m.m10 = Z.z * ra;
+    m.m12 = mid.x; m.m13 = mid.y; m.m14 = mid.z; m.m15 = 1;
+    DrawPart(tube, m, {ra, len, ra}, c, pattern, 0, rb / ra);
+}
+
+static Matrix Basis(Vector3 X, Vector3 Y, Vector3 Z) {
+    Matrix m = MatrixIdentity();
+    m.m0 = X.x; m.m1 = X.y; m.m2 = X.z;
+    m.m4 = Y.x; m.m5 = Y.y; m.m6 = Y.z;
+    m.m8 = Z.x; m.m9 = Z.y; m.m10 = Z.z;
+    return m;
+}
+
+static Vector3 Swing(float a, float splay = 0) { return Vector3Normalize({splay, -cosf(a), sinf(a)}); }
+
+static void DrawHand(Vector3 wrist, Vector3 Y, Vector3 out, Vector3 fwd, Color skin) {
+    Vector3 X = Vector3Normalize(Vector3Subtract(out, Vector3Scale(Y, Vector3DotProduct(out, Y))));
+    Vector3 Z = Vector3Normalize(Vector3CrossProduct(X, Y));
+    if (Vector3DotProduct(Z, fwd) < 0) Z = Vector3Negate(Z);
+    Matrix rot = Basis(X, Y, Z);
+    Ellipsoid(Vector3Add(wrist, Vector3Scale(Y, 0.045f)), {0.017f, 0.048f, 0.04f}, skin, P_SKIN, rot);
+    float lens[4] = {0.058f, 0.07f, 0.074f, 0.066f};
+    for (int i = 0; i < 4; i++) {
+        float off = (i - 1.5f) * 0.019f;
+        Vector3 knuckle = Vector3Add(Vector3Add(wrist, Vector3Scale(Y, 0.088f)), Vector3Scale(Z, off));
+        Vector3 tip = Vector3Add(Vector3Add(knuckle, Vector3Scale(Y, lens[i] * 0.8f)), Vector3Scale(X, -lens[i] * 0.4f));
+        Capsule(knuckle, tip, 0.0095f, 0.0078f, skin, P_SKIN);
+    }
+    Vector3 tb = Vector3Add(Vector3Add(Vector3Add(wrist, Vector3Scale(Y, 0.03f)), Vector3Scale(Z, 0.032f)), Vector3Scale(X, -0.01f));
+    Vector3 tt = Vector3Add(Vector3Add(Vector3Add(tb, Vector3Scale(Y, 0.042f)), Vector3Scale(Z, 0.024f)), Vector3Scale(X, -0.022f));
+    Capsule(tb, tt, 0.012f, 0.009f, skin, P_SKIN);
+}
+
+// A smooth body section with an oval cross-section (wider than deep), narrowing by k from a to b.
+static void OvalTube(Matrix rot, Vector3 a, Vector3 b, float rx, float rz, float k, Color c, int pattern) {
+    Vector3 d = Vector3Subtract(b, a);
+    float len = Vector3Length(d);
+    Vector3 Y = Vector3Scale(d, 1.0f / len);
+    Vector3 X = Vector3Transform({1, 0, 0}, rot), Z = Vector3Transform({0, 0, 1}, rot);
+    Vector3 mid = Vector3Scale(Vector3Add(a, b), 0.5f);
+    Matrix m = {};
+    m.m0 = X.x * rx; m.m1 = X.y * rx; m.m2 = X.z * rx;
+    m.m4 = Y.x * len; m.m5 = Y.y * len; m.m6 = Y.z * len;
+    m.m8 = Z.x * rz; m.m9 = Z.y * rz; m.m10 = Z.z * rz;
+    m.m12 = mid.x; m.m13 = mid.y; m.m14 = mid.z; m.m15 = 1;
+    DrawPart(tube, m, {rx, len, rz}, c, pattern, 0, k);
+}
+
+static void DrawCharacter(const Pose& p, const Look& lk) {
+    Matrix rot = MatrixRotateY(p.facing);
+    if (p.tumbling) rot = MatrixMultiply(rot, MatrixRotate(p.tAxis, p.tAngle));
+    Matrix body = MatrixMultiply(rot, MatrixTranslate(p.pos.x, p.pos.y, p.pos.z));
+    auto W = [&](Vector3 v) { return Vector3Transform(v, body); };
+    auto Dir = [&](Vector3 v) { return Vector3Transform(v, rot); };
+
+    float s = sinf(p.walk), amt = p.amt;
+    float legL = 0, legR = 0, kneeL = 0.06f, kneeR = 0.06f, armL = 0.05f, armR = 0.05f, elbow = 0.2f, splay = 0.12f;
+    if (p.tumbling) {
+        float f = worldTime * 18;
+        legL = sinf(f) * 0.9f; legR = -sinf(f) * 0.9f; kneeL = kneeR = 0.6f;
+        armL = 2.2f + sinf(f * 1.3f); armR = 2.2f - sinf(f * 1.1f); splay = 0.5f;
+    } else if (!p.grounded) {
+        if (p.vy > 0) { legL = 0.7f; kneeL = 1.2f; legR = -0.15f; kneeR = 0.35f; armL = armR = 2.6f; elbow = 0.25f; splay = 0.2f; }
+        else { legL = 0.3f; kneeL = 0.6f; legR = -0.1f; kneeR = 0.45f; armL = armR = 1.7f; elbow = 0.35f; splay = 0.5f; }
+    } else {
+        legL = s * 0.6f * amt; legR = -s * 0.6f * amt;
+        kneeL = 0.06f + fmaxf(0.0f, -cosf(p.walk)) * 0.85f * amt;
+        kneeR = 0.06f + fmaxf(0.0f, cosf(p.walk)) * 0.85f * amt;
+        armL = 0.05f - s * 0.5f * amt; armR = 0.05f + s * 0.5f * amt;
+        elbow = 0.2f + 0.4f * amt;
+    }
+    float breathe = (p.grounded && amt < 0.1f) ? sinf(worldTime * 2.2f) * 0.004f : 0;
+    Color belt = {50, 36, 28, 255}, lips = {176, 104, 96, 255}, white = {240, 240, 236, 255};
+    Color iris = {84, 58, 36, 255}, dark = {14, 12, 12, 255};
+
+    // legs: hip, knee, ankle, sneaker
+    for (int side = -1; side <= 1; side += 2) {
+        float lg = side < 0 ? legL : legR, kn = side < 0 ? kneeL : kneeR;
+        Vector3 hip = {side * 0.09f, -0.04f, 0};
+        Vector3 knee = Vector3Add(hip, Vector3Scale(Swing(lg), 0.41f));
+        Vector3 ankle = Vector3Add(knee, Vector3Scale(Swing(lg - kn), 0.40f));
+        Capsule(W(hip), W(knee), 0.08f, 0.056f, lk.pants, P_FABRIC);
+        Capsule(W(knee), W(ankle), 0.055f, 0.04f, lk.pants, P_FABRIC);
+        Matrix footRot = MatrixMultiply(MatrixRotateX(-(lg - kn) * 0.5f), rot);
+        Vector3 a = W(ankle);
+        Ellipsoid(Vector3Add(a, Vector3Transform({0, -0.02f, 0.045f}, footRot)), {0.049f, 0.04f, 0.115f}, lk.shoe, P_FABRIC, footRot);
+        Ellipsoid(Vector3Add(a, Vector3Transform({0, -0.046f, 0.045f}, footRot)), {0.053f, 0.013f, 0.122f}, white, P_RUBBER, footRot);
+    }
+
+    // torso: pelvis, belt, one smooth tapered trunk, rounded shoulders
+    Ellipsoid(W({0, 0.0f, 0}), {0.155f, 0.105f, 0.1f}, lk.pants, P_FABRIC, rot);
+    Ellipsoid(W({0, 0.075f, 0}), {0.147f, 0.024f, 0.098f}, belt, P_PLASTIC, rot);
+    OvalTube(rot, W({0, 0.09f, 0}), W({0, 0.44f + breathe, 0}), 0.14f, 0.093f, 1.2f, lk.shirt, P_FABRIC);
+    Ellipsoid(W({0, 0.09f, 0}), {0.14f, 0.04f, 0.093f}, lk.shirt, P_FABRIC, rot);
+    Ellipsoid(W({0, 0.45f + breathe, 0}), {0.175f, 0.105f, 0.112f}, lk.shirt, P_FABRIC, rot);
+    for (int side = -1; side <= 1; side += 2) {
+        Ellipsoid(W({side * 0.17f, 0.475f + breathe, 0}), {0.058f, 0.06f, 0.06f}, lk.shirt, P_FABRIC, rot);
+        Ellipsoid(W({side * 0.075f, 0.525f + breathe, -0.012f}), {0.085f, 0.045f, 0.065f}, lk.shirt, P_FABRIC, rot);   // trapezius
+    }
+
+    // arms: shoulder, elbow, wrist, hand with fingers
+    for (int side = -1; side <= 1; side += 2) {
+        float a = side < 0 ? armL : armR;
+        Vector3 sh = {side * 0.17f, 0.475f + breathe, 0};
+        Vector3 el = Vector3Add(sh, Vector3Scale(Swing(a, side * splay), 0.29f));
+        Vector3 hd = Vector3Add(el, Vector3Scale(Swing(a + elbow, side * splay * 0.6f), 0.25f));
+        Capsule(W(sh), W(el), 0.05f, 0.041f, lk.skin, P_SKIN);
+        Capsule(W(sh), W(Vector3Lerp(sh, el, 0.5f)), 0.06f, 0.054f, lk.shirt, P_FABRIC);
+        Capsule(W(el), W(hd), 0.04f, 0.029f, lk.skin, P_SKIN);
+        DrawHand(W(hd), Vector3Normalize(Dir(Vector3Subtract(hd, el))), Dir({(float)side, 0, 0}), Dir({0, 0, 1}), lk.skin);
+    }
+
+    // neck, skull, jaw, face, hair (head drawn 10% larger around its center)
+    auto HP = [](Vector3 v) { return Vector3{v.x * 1.1f, 0.76f + (v.y - 0.76f) * 1.1f, v.z * 1.1f}; };
+    auto HS = [](Vector3 v) { return Vector3Scale(v, 1.1f); };
+    Capsule(W({0, 0.53f, 0}), W({0, 0.66f, 0}), 0.064f, 0.056f, lk.skin, P_SKIN);
+    Ellipsoid(W(HP({0, 0.79f, -0.008f})), HS({0.088f, 0.105f, 0.1f}), lk.skin, P_SKIN, rot);
+    Ellipsoid(W(HP({0, 0.735f, 0.022f})), HS({0.072f, 0.075f, 0.078f}), lk.skin, P_SKIN, rot);
+    Ellipsoid(W(HP({0, 0.69f, 0.05f})), HS({0.035f, 0.03f, 0.035f}), lk.skin, P_SKIN, rot);
+    for (int side = -1; side <= 1; side += 2) {
+        Ellipsoid(W(HP({side * 0.045f, 0.74f, 0.06f})), HS({0.035f, 0.03f, 0.03f}), lk.skin, P_SKIN, rot);
+        Ellipsoid(W(HP({side * 0.088f, 0.765f, -0.005f})), HS({0.013f, 0.03f, 0.022f}), lk.skin, P_SKIN, rot);
+        Ellipsoid(W(HP({side * 0.032f, 0.778f, 0.082f})), HS({0.012f, 0.012f, 0.012f}), white, P_EYE, rot);
+        Ellipsoid(W(HP({side * 0.032f, 0.778f, 0.0925f})), HS({0.0066f, 0.0066f, 0.003f}), iris, P_EYE, rot);
+        Ellipsoid(W(HP({side * 0.032f, 0.778f, 0.0952f})), HS({0.003f, 0.003f, 0.0012f}), dark, P_EYE, rot);
+        Ellipsoid(W(HP({side * 0.033f, 0.797f, 0.091f})), HS({0.02f, 0.0045f, 0.007f}), lk.hair, P_HAIR, rot);
+        Ellipsoid(W(HP({side * 0.075f, 0.79f, -0.01f})), HS({0.025f, 0.05f, 0.07f}), lk.hair, P_HAIR, rot);
+    }
+    Ellipsoid(W(HP({0, 0.765f, 0.093f})), HS({0.012f, 0.022f, 0.015f}), lk.skin, P_SKIN, rot);
+    Ellipsoid(W(HP({0, 0.745f, 0.103f})), HS({0.016f, 0.014f, 0.016f}), lk.skin, P_SKIN, rot);
+    Ellipsoid(W(HP({0, 0.712f, 0.092f})), HS({0.02f, 0.006f, 0.009f}), lips, P_SKIN, rot);
+    Ellipsoid(W(HP({0, 0.703f, 0.09f})), HS({0.018f, 0.006f, 0.009f}), lips, P_SKIN, rot);
+    Ellipsoid(W(HP({0, 0.815f, -0.01f})), HS({0.093f, 0.075f, 0.105f}), lk.hair, P_HAIR, rot);
+    Ellipsoid(W(HP({0, 0.775f, -0.035f})), HS({0.09f, 0.085f, 0.08f}), lk.hair, P_HAIR, rot);
+    Ellipsoid(W(HP({0, 0.835f, 0.06f})), HS({0.07f, 0.03f, 0.04f}), lk.hair, P_HAIR, rot);
+}
+
+struct RemoteView { int id; Pose pose; Look look; bool dead, finished; int checkpoint, deaths; float time; std::string name; };
+static std::vector<RemoteView> remoteViews;
+
+static void DrawScene(bool withCharacter) {
+    Box({0, -12, 100}, {800, 1, 800}, WHITE, 0, P_LAVA);
+    for (auto& r : rocks) Ellipsoid(r.p, r.r, {110, 98, 88, 255}, P_ROCK);
+
+    for (auto& p : plats) {
+        if (p.pos.y < KILL_Y - 5) continue;
+        Color c = p.color;
+        if (p.kind == FALLING && p.fallState == 1 && sinf(worldTime * 40) > 0) c = {235, 70, 50, 255};
+        Box(p.pos, p.size, c, 0, p.pat);
+        float top = p.pos.y + p.size.y * 0.5f;
+        if (p.kind == CONVEYOR) {
+            float len = p.size.z, gap = 1.2f, speed = fabsf(p.belt.z);
+            for (int k = 0; k < (int)(len / gap); k++) {
+                float off = fmodf(k * gap - worldTime * speed, len);
+                if (off < 0) off += len;
+                Box({p.pos.x, top + 0.012f, p.pos.z - len / 2 + off}, {p.size.x * 0.85f, 0.02f, 0.12f}, {230, 190, 50, 255}, 0, P_PLASTIC);
+            }
+        }
+        if (p.kind == CHECKPOINT) {
+            bool on = p.cp <= pl.checkpoint;
+            Box({p.pos.x, top + 0.01f, p.pos.z}, {2.6f, 0.02f, 2.6f}, on ? Color{30, 120, 60, 255} : Color{90, 92, 98, 255}, 0, on ? P_NEON : P_METAL);
+        }
+        if (p.kind == GOAL) {
+            Box({p.pos.x - 3.2f, top + 2, p.pos.z}, {0.4f, 4, 0.4f}, {235, 235, 235, 255}, 0, P_METAL);
+            Box({p.pos.x + 3.2f, top + 2, p.pos.z}, {0.4f, 4, 0.4f}, {235, 235, 235, 255}, 0, P_METAL);
+            for (int k = 0; k < 8; k++)
+                Box({p.pos.x - 2.8f + k * 0.8f, top + 4, p.pos.z}, {0.8f, 0.5f, 0.3f}, k % 2 ? Color{24, 24, 26, 255} : Color{240, 240, 240, 255}, 0, P_PLASTIC);
+        }
+    }
+
+    for (auto& s : spinners) {
+        Box(s.c, {s.len, s.height, s.thick}, {200, 40, 36, 255}, -s.angle, P_METAL);
+        Box(Vector3Add(s.c, {0, 0.05f, 0}), {1.3f, s.height + 0.1f, 1.3f}, {200, 200, 205, 255}, -s.angle, P_METAL);
+    }
+
+    Color frameC = {96, 70, 48, 255};
+    for (float z : {92.6f, 109.4f}) {
+        Box({-1.6f, -1.25f, z}, {0.35f, 20.5f, 0.35f}, frameC, 0, P_WOOD);
+        Box({1.6f, -1.25f, z}, {0.35f, 20.5f, 0.35f}, frameC, 0, P_WOOD);
+        Box({0, 8.95f, z}, {3.55f, 0.35f, 0.35f}, frameC, 0, P_WOOD);
+    }
+    Box({0, 8.95f, 101}, {0.3f, 0.3f, 16.8f}, frameC, 0, P_WOOD);
+    for (auto& q : pends) {
+        Vector3 b = BobPos(q);
+        Capsule(q.pivot, b, 0.045f, 0.045f, {60, 60, 64, 255}, P_METAL);
+        Ellipsoid(b, {q.radius, q.radius, q.radius}, {70, 70, 76, 255}, P_METAL);
+    }
+
+    for (auto& c : crates) Box(c.pos, Vector3Scale(c.half, 2), {150, 100, 58, 255}, 0, P_WOOD);
+
+    if (withCharacter && pl.dead <= 0) {
+        Pose me = {pl.pos, pl.facing, pl.walk,
+                   fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK),
+                   pl.vel.y, pl.grounded, pl.tumble > 0, pl.tumbleAxis, pl.tumbleAngle};
+        DrawCharacter(me, MyLook());
+    }
+    for (auto& r : remoteViews) if (!r.dead) DrawCharacter(r.pose, r.look);
+
+    for (auto& q : pieces) Ellipsoid(q.pos, q.radii, q.color, q.pat, MatrixRotate(q.axis, q.ang));
+}
+
+static void DrawEffects() {
+    for (auto& p : particles) {
+        float k = p.life / p.maxLife, s = p.size * (0.4f + 0.6f * k);
+        Ellipsoid(p.pos, {s, s, s}, p.color, p.glow ? P_GLOW : P_PLASTIC);
+    }
+    for (auto& c : clouds) for (auto& b : c) Ellipsoid(b.p, b.r, WHITE, P_CLOUD);
+}
+
+static float RayFraction(Vector3 a, Vector3 b) {
+    Vector3 d = Vector3Subtract(b, a);
+    float best = 1.0f;
+    for (auto& s : solids) {
+        float t0 = 0, t1 = 1;
+        bool hit = true;
+        for (int ax = 0; ax < 3 && hit; ax++) {
+            float o = CompC(a, ax), dir = CompC(d, ax), mn = CompC(s.c, ax) - CompC(s.h, ax), mx = CompC(s.c, ax) + CompC(s.h, ax);
+            if (fabsf(dir) < 1e-6f) { if (o < mn || o > mx) hit = false; continue; }
+            float ta = (mn - o) / dir, tb = (mx - o) / dir;
+            if (ta > tb) std::swap(ta, tb);
+            t0 = fmaxf(t0, ta); t1 = fminf(t1, tb);
+            if (t0 > t1) hit = false;
+        }
+        if (hit && t0 > 0 && t0 < best) best = t0;
+    }
+    return best;
+}
+
+static net::PlayerState MyState() {
+    net::PlayerState s = {};
+    s.x = pl.pos.x; s.y = pl.pos.y; s.z = pl.pos.z;
+    s.facing = pl.facing; s.walk = pl.walk; s.vy = pl.vel.y;
+    s.amt = fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK);
+    s.tumbleAngle = pl.tumbleAngle; s.tax = pl.tumbleAxis.x; s.taz = pl.tumbleAxis.z;
+    s.flags = (pl.grounded ? 1 : 0) | (pl.tumble > 0 ? 2 : 0) | (pl.dead > 0 ? 4 : 0) | (pl.finished ? 8 : 0);
+    s.checkpoint = (uint8_t)pl.checkpoint;
+    s.deaths = (uint16_t)pl.deaths;
+    s.time = pl.time;
+    return s;
+}
+
+
+// =====================================================================
+//                              SETTINGS
+// =====================================================================
+
+struct Settings {
+    float renderScale = 1.0f;
+    int shadows = 2;   // 0 off, 1 low, 2 high
+    bool ao = true, bloom = true, rays = true, film = true, aa = true;
+    bool vsync = true, fullscreen = false, showFps = false;
+    int fpsCap = 3;
+    float fov = 65, sens = 1.0f;
+    bool internet = false, discordOn = true;
+    std::string name, lastJoin, serverName, discordAppId;
+};
+static const int FPS_CAPS[] = {30, 60, 120, 144, 0};
+static const char* FPS_NAMES[] = {"30", "60", "120", "144", "Unlimited"};
+static const char* SHADOW_NAMES[] = {"Off", "Low", "High"};
+static Settings cfg;
+
+static std::string ConfigPath() {
+    std::string dir = SettingsDir();
+    MakeDir(dir);
+    return dir + "/settings.cfg";
+}
+
+static void SaveSettings() {
+    FILE* f = fopen(ConfigPath().c_str(), "w");
+    if (!f) return;
+    fprintf(f, "renderScale=%g\nshadows=%d\nao=%d\nbloom=%d\nrays=%d\nfilm=%d\naa=%d\nvsync=%d\nfullscreen=%d\n"
+               "showFps=%d\nfpsCap=%d\nfov=%g\nsens=%g\ninternet=%d\nname=%s\nlastJoin=%s\nserverName=%s\ndiscordOn=%d\ndiscordAppId=%s\n",
+            cfg.renderScale, cfg.shadows, cfg.ao, cfg.bloom, cfg.rays, cfg.film, cfg.aa, cfg.vsync, cfg.fullscreen,
+            cfg.showFps, cfg.fpsCap, cfg.fov, cfg.sens, cfg.internet, cfg.name.c_str(), cfg.lastJoin.c_str(),
+            cfg.serverName.c_str(), cfg.discordOn, cfg.discordAppId.c_str());
+    fclose(f);
+}
+
+static void LoadSettings() {
+    FILE* f = fopen(ConfigPath().c_str(), "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        std::string l(line);
+        while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+        size_t eq = l.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = l.substr(0, eq), v = l.substr(eq + 1);
+        int i = atoi(v.c_str());
+        float x = (float)atof(v.c_str());
+        if (k == "renderScale") cfg.renderScale = Clamp(x, 0.5f, 1.0f);
+        else if (k == "shadows") cfg.shadows = std::clamp(i, 0, 2);
+        else if (k == "ao") cfg.ao = i;
+        else if (k == "bloom") cfg.bloom = i;
+        else if (k == "rays") cfg.rays = i;
+        else if (k == "film") cfg.film = i;
+        else if (k == "aa") cfg.aa = i;
+        else if (k == "vsync") cfg.vsync = i;
+        else if (k == "fullscreen") cfg.fullscreen = i;
+        else if (k == "showFps") cfg.showFps = i;
+        else if (k == "fpsCap") cfg.fpsCap = std::clamp(i, 0, 4);
+        else if (k == "fov") cfg.fov = Clamp(x, 50, 100);
+        else if (k == "sens") cfg.sens = Clamp(x, 0.2f, 3.0f);
+        else if (k == "internet") cfg.internet = i;
+        else if (k == "name") cfg.name = v.substr(0, 15);
+        else if (k == "lastJoin") cfg.lastJoin = v.substr(0, 63);
+        else if (k == "serverName") cfg.serverName = v.substr(0, 31);
+        else if (k == "discordOn") cfg.discordOn = i;
+        else if (k == "discordAppId") cfg.discordAppId = v.substr(0, 22);
+    }
+    fclose(f);
+}
+
+// =====================================================================
+//                         GOING ONLINE / OFFLINE
+// =====================================================================
+
+static int onlineMode = 0;   // 0 offline, 1 hosting, 2 joined
+static std::thread serverThread;
+static std::atomic<bool> stopServer(false);
+static std::atomic<int> serverState(0);
+static portmap::Mapper mapper;
+static std::string joinAddr, onlineError;
+static std::vector<std::string> lanAddrs;
+static int port = net::DEFAULT_PORT;
+
+static void GoOffline() {
+    if (client) { client->Stop(); delete client; client = nullptr; }
+    mapper.Stop();
+    if (serverThread.joinable()) { stopServer = true; serverThread.join(); }
+    stopServer = false;
+    serverState = 0;
+    onlineMode = 0;
+    remoteViews.clear();
+}
+
+static void StartHost() {
+    GoOffline();
+    onlineError.clear();
+    net::ServerOptions opt;
+    opt.name = cfg.serverName;
+    opt.discordApp = cfg.discordAppId;
+    serverThread = std::thread(net::RunServer, port, &stopServer, false, &serverState, opt);
+    for (int i = 0; i < 50 && serverState == 0; i++) SleepMs(10);
+    if (serverState < 0) {
+        serverThread.join();
+        serverState = 0;
+        onlineError = "Couldn't host: port " + std::to_string(port) + " is in use. Is another server running?";
+        return;
+    }
+    client = new net::Client();
+    client->Start("127.0.0.1", port, cfg.name.c_str());
+    onlineMode = 1;
+    lanAddrs = net::LocalAddresses();
+    if (cfg.internet) mapper.Start(port);
+    FullReset();
+}
+
+static void StartJoin(const std::string& addr) {
+    GoOffline();
+    onlineError.clear();
+    std::string host = addr;
+    int p = port;
+    size_t colon = host.rfind(':');
+    if (colon != std::string::npos) { p = atoi(host.c_str() + colon + 1); host = host.substr(0, colon); }
+    client = new net::Client();
+    if (host.empty() || p <= 0 || !client->Start(host.c_str(), p, cfg.name.c_str())) {
+        delete client;
+        client = nullptr;
+        onlineError = "Couldn't find \"" + addr + "\"";
+        return;
+    }
+    onlineMode = 2;
+    joinAddr = addr;
+    cfg.lastJoin = addr;
+    SaveSettings();
+    FullReset();
+}
+
+// =====================================================================
+//                         MENU WIDGETS
+// =====================================================================
+
+struct UI {
+    Font font;
+    Vector2 mouse{};
+    bool pressed = false, down = false;
+    int activeText = -1, dragSlider = -1;
+
+    void Begin() {
+        mouse = GetMousePosition();
+        pressed = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+        down = IsMouseButtonDown(MOUSE_BUTTON_LEFT);
+        if (!down) dragSlider = -1;
+        if (pressed) activeText = -1;
+    }
+    bool Hover(Rectangle r) const { return CheckCollisionPointRec(mouse, r); }
+    void Label(const char* s, float x, float y, float size = 20, Color c = WHITE) { DrawTextEx(font, s, {x, y}, size, 1, c); }
+    float Width(const char* s, float size = 20) { return MeasureTextEx(font, s, size, 1).x; }
+
+    bool Button(Rectangle r, const char* label, bool selected = false, bool enabled = true) {
+        bool h = enabled && Hover(r);
+        Color bg = selected ? Color{64, 124, 220, 255} : h ? Color{255, 255, 255, 50} : Color{255, 255, 255, 24};
+        DrawRectangleRounded(r, 0.3f, 8, bg);
+        Vector2 m = MeasureTextEx(font, label, 20, 1);
+        DrawTextEx(font, label, {r.x + (r.width - m.x) / 2, r.y + (r.height - m.y) / 2}, 20, 1, enabled ? WHITE : Fade(WHITE, 0.35f));
+        return h && pressed;
+    }
+
+    bool Toggle(Rectangle r, const char* label, bool& v) {
+        Label(label, r.x, r.y + (r.height - 20) / 2);
+        Rectangle sw = {r.x + r.width - 52, r.y + (r.height - 26) / 2, 52, 26};
+        DrawRectangleRounded(sw, 1, 12, v ? Color{70, 190, 110, 255} : Color{255, 255, 255, 40});
+        DrawCircle((int)(v ? sw.x + sw.width - 13 : sw.x + 13), (int)(sw.y + 13), 11, WHITE);
+        bool hit = Hover(r) && pressed;
+        if (hit) v = !v;
+        return hit;
+    }
+
+    bool Slider(Rectangle r, const char* label, float& v, float mn, float mx, const char* valueText, int id) {
+        Label(label, r.x, r.y + (r.height - 20) / 2);
+        Rectangle track = {r.x + r.width - 250, r.y + r.height / 2 - 3, 170, 6};
+        float t = (v - mn) / (mx - mn);
+        DrawRectangleRounded(track, 1, 6, Fade(WHITE, 0.2f));
+        DrawRectangleRounded({track.x, track.y, track.width * t, 6}, 1, 6, {64, 124, 220, 255});
+        DrawCircle((int)(track.x + track.width * t), (int)(track.y + 3), 9, WHITE);
+        if (pressed && Hover({track.x - 12, r.y, track.width + 24, r.height})) dragSlider = id;
+        bool changed = false;
+        if (dragSlider == id) {
+            float nv = mn + Clamp((mouse.x - track.x) / track.width, 0, 1) * (mx - mn);
+            changed = nv != v;
+            v = nv;
+        }
+        Label(valueText, track.x + track.width + 16, r.y + (r.height - 20) / 2, 20, LIGHTGRAY);
+        return changed;
+    }
+
+    bool Choice(Rectangle r, const char* label, int& idx, const char** opts, int n) {
+        Label(label, r.x, r.y + (r.height - 20) / 2);
+        Rectangle left = {r.x + r.width - 200, r.y + 3, 34, r.height - 6}, right = {r.x + r.width - 34, r.y + 3, 34, r.height - 6};
+        bool changed = false;
+        if (Button(left, "<")) { idx = (idx + n - 1) % n; changed = true; }
+        if (Button(right, ">")) { idx = (idx + 1) % n; changed = true; }
+        float cx = (left.x + left.width + right.x) / 2;
+        Label(opts[idx], cx - Width(opts[idx]) / 2, r.y + (r.height - 20) / 2);
+        return changed;
+    }
+
+    bool TextBox(Rectangle r, std::string& s, int id, int maxLen, const char* placeholder = "") {
+        if (pressed && Hover(r)) activeText = id;
+        bool act = activeText == id, changed = false;
+        if (act) DrawRectangleRounded({r.x - 2, r.y - 2, r.width + 4, r.height + 4}, 0.25f, 8, {64, 124, 220, 255});
+        DrawRectangleRounded(r, 0.25f, 8, {38, 42, 52, 255});
+        if (act) {
+            int c;
+            while ((c = GetCharPressed()) > 0)
+                if (c >= 32 && c < 127 && (int)s.size() < maxLen) { s += (char)c; changed = true; }
+            if ((IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) && !s.empty()) { s.pop_back(); changed = true; }
+            if (IsKeyPressed(KEY_V) && (IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER))) {
+                const char* cb = GetClipboardText();
+                for (; cb && *cb && (int)s.size() < maxLen; cb++)
+                    if (*cb >= 32 && *cb < 127) { s += *cb; changed = true; }
+            }
+        }
+        float ty = r.y + (r.height - 20) / 2;
+        if (s.empty() && !act) Label(placeholder, r.x + 10, ty, 20, Fade(WHITE, 0.35f));
+        else Label(s.c_str(), r.x + 10, ty);
+        if (act && fmodf((float)GetTime(), 1.0f) < 0.5f) DrawRectangle((int)(r.x + 12 + Width(s.c_str())), (int)ty, 2, 20, WHITE);
+        return changed;
+    }
+};
+
+// =====================================================================
+//                                MAIN
+// =====================================================================
+
+static std::atomic<bool>* gStop = nullptr;
+static void OnSignal(int) { if (gStop) *gStop = true; }
+
+static void PrintUsage() {
+    printf("Usage:\n"
+           "  ./obby                          play (open the menu with Esc to host or join)\n"
+           "  ./obby host [name]              host a game on this Mac and play on it\n"
+           "  ./obby join <address> [name]    join a game\n"
+           "  ./obby server [internet] [--name \"Server name\"] [port]\n"
+           "                                  run only the server, with no window; add \"internet\"\n"
+           "                                  to let players outside your network join\n");
+}
+
+struct ShadowMap { RenderTexture2D rt{}; int res = 0; };
+
+static void MakeShadowMap(ShadowMap& s, int res) {
+    if (s.rt.id) { rlUnloadTexture(s.rt.depth.id); rlUnloadFramebuffer(s.rt.id); s = ShadowMap(); }
+    if (res <= 0) return;
+    s.res = res;
+    s.rt.id = rlLoadFramebuffer();
+    s.rt.texture.width = s.rt.texture.height = res;
+    rlEnableFramebuffer(s.rt.id);
+    s.rt.depth = {rlLoadTextureDepth(res, res, false), res, res, 1, 19};
+    rlFramebufferAttach(s.rt.id, s.rt.depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
+    if (!rlFramebufferComplete(s.rt.id)) { rlDisableFramebuffer(); MakeShadowMap(s, 0); return; }
+    rlDisableFramebuffer();
+}
+
+int main(int argc, char** argv) {
+    std::string mode = argc > 1 ? argv[1] : "solo";
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);   // a closed connection shouldn't end the game
+#endif
+    LoadSettings();
+
+    // ---- headless server ----
+    if (mode == "server") {
+        bool internet = false;
+        net::ServerOptions opt;
+        opt.name = cfg.serverName.empty() ? "Sky Obby server" : cfg.serverName;
+        opt.discordApp = cfg.discordAppId;
+        for (int i = 2; i < argc; i++) {
+            std::string a = argv[i];
+            if (a == "internet") internet = true;
+            else if (a == "--name" && i + 1 < argc) opt.name = std::string(argv[++i]).substr(0, 31);
+            else if (atoi(a.c_str()) > 0) port = atoi(a.c_str());
+        }
+        std::atomic<bool> stop(false);
+        std::atomic<int> state(0);
+        gStop = &stop;
+        signal(SIGINT, OnSignal);
+        signal(SIGTERM, OnSignal);
+        std::thread th(net::RunServer, port, &stop, true, &state, opt);
+        for (int i = 0; i < 50 && state == 0; i++) SleepMs(10);
+        portmap::Mapper m;
+        if (internet && state > 0) {
+            m.Start(port);
+            while (!stop && m.GetState() == portmap::Mapper::WORKING) SleepMs(100);
+            printf("%s\n", m.Message().c_str());
+            if (m.GetState() == portmap::Mapper::OPEN && !m.PublicIp().empty())
+                printf("Players anywhere join with:  " EXE_NAME " join %s\n", m.PublicIp().c_str());
+            fflush(stdout);
+        }
+        th.join();
+        m.Stop();
+        printf("Server stopped.\n");
+        return 0;
+    }
+
+    std::string startJoin;
+    if (mode == "host") { if (argc > 2) cfg.name = std::string(argv[2]).substr(0, 15); }
+    else if (mode == "join") {
+        if (argc < 3) { PrintUsage(); return 1; }
+        startJoin = argv[2];
+        if (argc > 3) cfg.name = std::string(argv[3]).substr(0, 15);
+    } else if (mode != "solo") { PrintUsage(); return 1; }
+    if (cfg.name.empty()) { SetRandomSeed((unsigned)time(nullptr)); cfg.name = "Player" + std::to_string(GetRandomValue(10, 99)); }
+    if (cfg.serverName.empty()) cfg.serverName = (cfg.name + "'s server").substr(0, 31);
+    SaveSettings();
+
+    SetConfigFlags((cfg.vsync ? FLAG_VSYNC_HINT : 0) | FLAG_WINDOW_RESIZABLE);
+    InitWindow(1280, 720, "Sky Obby");
+    SetExitKey(KEY_NULL);
+    SetTargetFPS(FPS_CAPS[cfg.fpsCap]);
+    if (cfg.fullscreen) ToggleBorderlessWindowed();
+    rlSetClipPlanes(0.1, 1500.0);
+
+    lit = LoadShaderFromMemory(LIT_VS, LIT_FS);
+    lit.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocation(lit, "matModel");
+    lit.locs[SHADER_LOC_MATRIX_NORMAL] = GetShaderLocation(lit, "matNormal");
+    depthSh = LoadShaderFromMemory(DEPTH_VS, DEPTH_FS);
+    locSize = GetShaderLocation(lit, "objSize");
+    locPattern = GetShaderLocation(lit, "pattern");
+    locIsBox = GetShaderLocation(lit, "isBox");
+    locTaperLit = GetShaderLocation(lit, "taper");
+    locTaperDepth = GetShaderLocation(depthSh, "taper");
+    int locView = GetShaderLocation(lit, "viewPos"), locTime = GetShaderLocation(lit, "time");
+    int locLightVP = GetShaderLocation(lit, "lightVP"), locShadow = GetShaderLocation(lit, "shadowMap");
+    int locUseShadow = GetShaderLocation(lit, "useShadow"), locShadowTexel = GetShaderLocation(lit, "shadowTexel");
+    Vector3 lightDir = Vector3Normalize({0.55f, -0.5f, -0.67f});
+    SetShaderValue(lit, GetShaderLocation(lit, "lightDir"), &lightDir, SHADER_UNIFORM_VEC3);
+
+    Shader ssao = LoadShaderFromMemory(POST_VS, SSAO_FS);
+    Shader down = LoadShaderFromMemory(POST_VS, DOWN_FS);
+    Shader up = LoadShaderFromMemory(POST_VS, UP_FS);
+    Shader comp = LoadShaderFromMemory(POST_VS, COMPOSITE_FS);
+    Shader fxaa = LoadShaderFromMemory(POST_VS, FXAA_FS);
+    int lProj = GetShaderLocation(ssao, "proj"), lClip = GetShaderLocation(ssao, "clip");
+    int lDownTexel = GetShaderLocation(down, "texel"), lPre = GetShaderLocation(down, "prefilter");
+    int lUpTexel = GetShaderLocation(up, "texel");
+    int lAo = GetShaderLocation(comp, "aoTex"), lBloom = GetShaderLocation(comp, "bloomTex"), lDepth = GetShaderLocation(comp, "depthTex");
+    int lAoTexel = GetShaderLocation(comp, "aoTexel"), lSun = GetShaderLocation(comp, "sunPos"), lSunVis = GetShaderLocation(comp, "sunVis");
+    int lCTime = GetShaderLocation(comp, "time"), lRes = GetShaderLocation(comp, "res");
+    int lAoOn = GetShaderLocation(comp, "aoOn"), lFilm = GetShaderLocation(comp, "film"), lBloomAmt = GetShaderLocation(comp, "bloomAmt");
+    int lRcp = GetShaderLocation(fxaa, "rcp");
+
+    ShadowMap shadow;
+    int shadowSetting = -1;
+
+    cube = LoadModelFromMesh(GenMeshCube(1, 1, 1));
+    sphere = LoadModelFromMesh(GenMeshSphere(1, 28, 36));
+    tube = LoadModelFromMesh(MakeTube(24));
+    SetPassShader();
+
+    UI ui;
+    ui.font = GetFontDefault();
+#if defined(_WIN32)
+    const char* fonts[] = {"C:/Windows/Fonts/arialbd.ttf"};
+#elif defined(__APPLE__)
+    const char* fonts[] = {"/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf"};
+#else
+    const char* fonts[] = {"/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+                           "/usr/share/fonts/liberation/LiberationSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"};
+#endif
+    const char* fontPath = "";
+    for (const char* fp : fonts) if (FileExists(fp)) { fontPath = fp; break; }
+    if (*fontPath) { ui.font = LoadFontEx(fontPath, 72, 0, 0); SetTextureFilter(ui.font.texture, TEXTURE_FILTER_BILINEAR); }
+    Font& font = ui.font;
+
+    SetRandomSeed(7);
+    for (int i = 0; i < 34; i++) {
+        Vector3 c = {Rand(-220, 220), Rand(30, 60), Rand(-80, 320)};
+        if (fabsf(c.x) < 40 && c.z > -20 && c.z < 220) c.x += c.x < 0 ? -60 : 60;
+        float s = Rand(5, 11);
+        std::vector<Blob> cl;
+        for (int k = 0; k < 7; k++)
+            cl.push_back({Vector3Add(c, {Rand(-2.2f, 2.2f) * s * 0.6f, Rand(-0.2f, 0.5f) * s * 0.5f, Rand(-1, 1) * s * 0.5f}),
+                          {s * Rand(0.6f, 1.0f), s * Rand(0.4f, 0.65f), s * Rand(0.55f, 0.9f)}});
+        clouds.push_back(cl);
+    }
+    for (int i = 0; i < 14; i++) {   // distant mountains: a wide base, a shoulder and a peak
+        float side = i % 2 ? 1.0f : -1.0f;
+        Vector3 c = {side * Rand(120, 260), -12, Rand(-80, 320)};
+        float w = Rand(35, 70), h = Rand(40, 90);
+        rocks.push_back({c, {w, h * 0.45f, w * Rand(0.7f, 1.0f)}});
+        rocks.push_back({Vector3Add(c, {Rand(-0.2f, 0.2f) * w, h * 0.3f, Rand(-0.2f, 0.2f) * w}), {w * 0.6f, h * 0.55f, w * 0.55f}});
+        rocks.push_back({Vector3Add(c, {Rand(-0.25f, 0.25f) * w, h * 0.65f, Rand(-0.2f, 0.2f) * w}), {w * 0.28f, h * 0.45f, w * 0.3f}});
+    }
+    SetRandomSeed((unsigned)time(nullptr));
+
+    BuildLevel();
+    FullReset();
+    if (mode == "host") StartHost();
+    else if (mode == "join") StartJoin(startJoin);
+
+    Camera3D cam = {};
+    cam.up = {0, 1, 0};
+    cam.projection = CAMERA_PERSPECTIVE;
+    float camYaw = 0, camPitch = 0.3f, camDist = 9;
+    bool shiftLock = false, shiftBeforeMenu = false, showHelp = true, menuOpen = false, quit = false;
+    int menuPage = 0;   // 0 settings, 1 online
+    std::string nameEdit = cfg.name, joinEdit = cfg.lastJoin, serverEdit = cfg.serverName, discordEdit = cfg.discordAppId, announceEdit;
+    std::string announceText;
+    float announceTimer = 0;
+    net::LanBrowser browser;
+    discord::Presence presence;
+    int64_t startTime = (int64_t)time(nullptr);
+    double nextAddrRefresh = 0;
+    auto InviteAddress = [&]() -> std::string {
+        if (onlineMode == 1 && cfg.internet && mapper.GetState() == portmap::Mapper::OPEN && !mapper.PublicIp().empty())
+            return mapper.PublicIp();
+        if (onlineMode == 2 && joinAddr != "127.0.0.1" && joinAddr != "localhost") return joinAddr;
+        if (onlineMode) return lanAddrs.empty() ? "" : lanAddrs[0];
+        return "";
+    };
+    auto InviteText = [&]() {
+        std::string name = client && client->serverName[0] ? client->serverName : cfg.serverName;
+        return "Come play Sky Obby with me in \"" + name + "\"! Open Sky Obby and join: " + InviteAddress();
+    };
+    float acc = 0, sendTimer = 0;
+    std::vector<bool> wasDead(net::MAX_PLAYERS, false);
+
+    RT scene, aoRT, ldr, bloom[5];
+    int curW = 0, curH = 0;
+    float curScale = 0;
+
+    while (!WindowShouldClose() && !quit) {
+        float frame = fminf(GetFrameTime(), 0.1f);
+        int sw = GetScreenWidth(), shh = GetScreenHeight();
+        int rw = std::max(1, (int)(sw * cfg.renderScale)), rh = std::max(1, (int)(shh * cfg.renderScale));
+        if (sw != curW || shh != curH || cfg.renderScale != curScale) {
+            FreeRT(scene); FreeRT(aoRT); FreeRT(ldr);
+            for (auto& b : bloom) FreeRT(b);
+            scene = MakeRT(rw, rh, true, true);
+            aoRT = MakeRT(std::max(1, rw / 2), std::max(1, rh / 2), false, false);
+            ldr = MakeRT(rw, rh, false, false);
+            for (int i = 0; i < 5; i++) bloom[i] = MakeRT(std::max(1, rw >> (i + 1)), std::max(1, rh >> (i + 1)), true, false);
+            curW = sw; curH = shh; curScale = cfg.renderScale;
+        }
+        if (shadowSetting != cfg.shadows) {
+            MakeShadowMap(shadow, cfg.shadows == 0 ? 0 : cfg.shadows == 1 ? 2048 : 4096);
+            int use = shadow.rt.id ? 1 : 0;
+            float texel = shadow.res ? 1.0f / shadow.res : 0;
+            SetShaderValue(lit, locUseShadow, &use, SHADER_UNIFORM_INT);
+            SetShaderValue(lit, locShadowTexel, &texel, SHADER_UNIFORM_FLOAT);
+            shadowSetting = cfg.shadows;
+        }
+        cam.fovy = cfg.fov;
+
+        // ---- menu open / close ----
+        if (IsKeyPressed(KEY_ESCAPE)) {
+            if (menuOpen && ui.activeText >= 0) ui.activeText = -1;
+            else {
+                menuOpen = !menuOpen;
+                if (menuOpen) { shiftBeforeMenu = shiftLock; shiftLock = false; EnableCursor(); nameEdit = cfg.name; }
+                else {
+                    if (shiftBeforeMenu) { shiftLock = true; DisableCursor(); }
+                    SaveSettings();
+                }
+            }
+        }
+
+        // ---- input ----
+        if (!menuOpen && (IsKeyPressed(KEY_LEFT_SHIFT) || IsKeyPressed(KEY_RIGHT_SHIFT))) {
+            shiftLock = !shiftLock;
+            if (shiftLock) DisableCursor(); else EnableCursor();
+        }
+        Vector2 md = GetMouseDelta();
+        if (!menuOpen && (shiftLock || IsMouseButtonDown(MOUSE_BUTTON_RIGHT))) {
+            camYaw -= md.x * 0.004f * cfg.sens;
+            camPitch = Clamp(camPitch + md.y * 0.004f * cfg.sens, -0.5f, 1.4f);
+        }
+        if (!menuOpen) {
+            if (IsKeyDown(KEY_LEFT)) camYaw += 2.2f * frame;
+            if (IsKeyDown(KEY_RIGHT)) camYaw -= 2.2f * frame;
+            camDist = Clamp(camDist - GetMouseWheelMove(), 0.6f, 22.0f);
+            if (IsKeyPressed(KEY_H)) showHelp = !showHelp;
+        }
+
+        Vector3 fwd = {sinf(camYaw), 0, cosf(camYaw)}, right = {-cosf(camYaw), 0, sinf(camYaw)};
+        float f = (float)(IsKeyDown(KEY_W) || IsKeyDown(KEY_UP)) - (float)(IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN));
+        float r = (float)IsKeyDown(KEY_D) - (float)IsKeyDown(KEY_A);
+        Vector3 wish = Vector3Add(Vector3Scale(fwd, f), Vector3Scale(right, r));
+        if (Vector3Length(wish) > 0) wish = Vector3Normalize(wish);
+        bool alive = pl.dead <= 0 && !pl.finished && !menuOpen;
+        if (!alive) wish = {0, 0, 0};
+        bool jumpHeld = alive && IsKeyDown(KEY_SPACE);
+        if (alive && IsKeyPressed(KEY_SPACE)) pl.jumpBuf = 0.12f;
+        if (alive && IsKeyPressed(KEY_R)) Die();
+        if (!menuOpen && pl.finished && IsKeyPressed(KEY_ENTER)) FullReset();
+
+        // ---- network ----
+        if (client) {
+            client->Poll();
+            for (int idx : client->triggers) if (idx >= 0 && idx < (int)plats.size()) StartFall(idx);
+            client->triggers.clear();
+            for (auto& fm : client->forces) {
+                if (fm.kind == net::FORCE_TELEPORT) { pl.pos = {fm.x, fm.y, fm.z}; pl.vel = {0, 0, 0}; Toast("The admin moved you"); }
+                else if (fm.kind == net::FORCE_CHECKPOINT) {
+                    for (auto& p : plats)
+                        if (p.kind == CHECKPOINT && p.cp == fm.value) { pl.checkpoint = fm.value; pl.spawn = SpawnOn(p); Respawn(); }
+                } else if (fm.kind == net::FORCE_RESET) { FullReset(); Toast("The admin restarted the run"); }
+            }
+            client->forces.clear();
+            for (auto& a : client->announcements) { announceText = a; announceTimer = 6; }
+            client->announcements.clear();
+            if (client->discordApp[0] && cfg.discordAppId.empty()) { cfg.discordAppId = client->discordApp; discordEdit = cfg.discordAppId; SaveSettings(); }
+            if (client->kicked) {
+                int k = client->kicked;
+                GoOffline();
+                FullReset();
+                onlineError = k == 2 ? "You were banned from that server." : "You were removed from that server.";
+                menuOpen = true; menuPage = 1; shiftLock = false; EnableCursor();
+            }
+        }
+        if (GetTime() > nextAddrRefresh) { lanAddrs = net::LocalAddresses(); nextAddrRefresh = GetTime() + 10; }
+        browser.Poll();
+
+        // ---- Discord status ----
+        presence.Update(cfg.discordOn, cfg.discordAppId, GetTime());
+        if (!presence.joinRequest.empty()) { std::string j = presence.joinRequest; presence.joinRequest.clear(); StartJoin(j); joinEdit = j; }
+        if (presence.Ready()) {
+            std::string details = pl.finished ? "Finished the obby" : TextFormat("Stage %d of 8", pl.checkpoint);
+            std::string state = "Playing solo", party, secret;
+            int size = 1;
+            if (client && client->connected) {
+                state = std::string("In ") + client->serverName;
+                secret = InviteAddress();
+                party = "skyobby-" + secret;
+                size = 1 + (int)remoteViews.size();
+            }
+            presence.SetActivity(details, state, startTime, party, size, net::MAX_PLAYERS, secret, GetTime());
+        }
+
+        // ---- simulation (follows the server's clock when online) ----
+        auto step = [&]() {
+            StepWorld();
+            BuildSolids();
+            StepCrates();
+            if (pl.dead <= 0) StepPlayer(wish, jumpHeld);
+        };
+        if (client && client->haveClock) {
+            double target = client->ServerTime();
+            if (fabs(target - worldTime) > 0.5) worldTime = (float)target - DT;
+            int n = 0;
+            while (worldTime + DT <= target && n++ < 120) step();
+        } else {
+            acc += frame;
+            int n = 0;
+            while (acc >= DT && n++ < 120) { step(); acc -= DT; }
+            if (acc > DT) acc = 0;
+        }
+        if (pl.dead > 0) { pl.dead -= frame; if (pl.dead <= 0) Respawn(); }
+        UpdateEffects(frame);
+        if (!pl.finished) pl.time += frame;
+        toastTimer -= frame;
+        if (pl.tumble > 0) { pl.tumble -= frame; pl.tumbleAngle += 13 * frame; } else pl.tumbleAngle = 0;
+
+        if (shiftLock) pl.facing = camYaw;
+        else if (Vector3Length(wish) > 0) {
+            float target = atan2f(wish.x, wish.z);
+            float diff = atan2f(sinf(target - pl.facing), cosf(target - pl.facing));
+            pl.facing += diff * fminf(1.0f, 18.0f * frame);
+        }
+        float hs = Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z});
+        if (pl.grounded && hs > 0.3f) pl.walk += hs * frame * 1.75f;
+
+        remoteViews.clear();
+        if (client) {
+            sendTimer -= frame;
+            if (sendTimer <= 0) { client->SendState(MyState()); sendTimer = 1.0f / 30.0f; }
+            double renderT = client->ServerTime() - 0.1;
+            for (int id = 0; id < net::MAX_PLAYERS; id++) {
+                net::PlayerState s;
+                if (!client->Sample(id, renderT, s)) { wasDead[id] = false; continue; }
+                RemoteView v;
+                v.id = id;
+                v.pose = {{s.x, s.y, s.z}, s.facing, s.walk, s.amt, s.vy, (s.flags & 1) != 0, (s.flags & 2) != 0,
+                          Vector3Normalize({s.tax, 0, s.taz + 1e-4f}), s.tumbleAngle};
+                v.look = LookFor(id);
+                v.dead = (s.flags & 4) != 0;
+                v.finished = (s.flags & 8) != 0;
+                v.checkpoint = s.checkpoint;
+                v.deaths = s.deaths;
+                v.time = s.time;
+                v.name = client->remotes[id].name;
+                if (v.dead && !wasDead[id]) SpawnDebris(v.pose.pos, v.pose.facing, {0, 0, 0}, v.look);
+                wasDead[id] = v.dead;
+                remoteViews.push_back(v);
+            }
+        }
+
+        // ---- camera ----
+        Vector3 target = Vector3Add(pl.pos, {0, 0.6f, 0});
+        if (shiftLock) target = Vector3Add(target, Vector3Scale(right, 0.9f));
+        Vector3 back = {-fwd.x * cosf(camPitch), sinf(camPitch), -fwd.z * cosf(camPitch)};
+        float frac = RayFraction(target, Vector3Add(target, Vector3Scale(back, camDist)));
+        float dist = fmaxf(0.4f, frac * camDist - (frac < 1 ? 0.3f : 0));
+        cam.target = target;
+        cam.position = Vector3Add(target, Vector3Scale(back, dist));
+        bool firstPerson = dist < 1.0f;
+
+        BeginDrawing();
+
+        // ---- shadow pass ----
+        Vector3 lt = pl.dead > 0 ? pl.spawn : pl.pos;
+        Vector3 eye = Vector3Subtract(lt, Vector3Scale(lightDir, 100));
+        Matrix lightView = MatrixLookAt(eye, lt, {0, 1, 0});
+        Matrix lightProj = MatrixOrtho(-SHADOW_HALF, SHADOW_HALF, -SHADOW_HALF, SHADOW_HALF, 1, 250);
+        if (shadow.rt.id) {
+            float texel = SHADOW_HALF * 2 / shadow.res;   // snap to whole texels so shadows don't shimmer
+            Vector3 ls = Vector3Transform(lt, lightView);
+            Vector3 snapped = {roundf(ls.x / texel) * texel, roundf(ls.y / texel) * texel, ls.z};
+            Vector3 shift = Vector3Subtract(Vector3Transform(snapped, MatrixInvert(lightView)), lt);
+            lightView = MatrixLookAt(Vector3Add(eye, shift), Vector3Add(lt, shift), {0, 1, 0});
+            depthPass = true;
+            SetPassShader();
+            BeginTextureMode(shadow.rt);
+            ClearBackground(WHITE);
+            rlDrawRenderBatchActive();
+            rlMatrixMode(RL_PROJECTION);
+            rlPushMatrix();
+            rlLoadIdentity();
+            rlMultMatrixf(MatrixToFloat(lightProj));
+            rlMatrixMode(RL_MODELVIEW);
+            rlLoadIdentity();
+            rlMultMatrixf(MatrixToFloat(lightView));
+            rlEnableDepthTest();
+            DrawScene(true);
+            rlDrawRenderBatchActive();
+            rlMatrixMode(RL_PROJECTION);
+            rlPopMatrix();
+            rlMatrixMode(RL_MODELVIEW);
+            rlLoadIdentity();
+            EndTextureMode();
+            depthPass = false;
+            SetPassShader();
+        }
+        Matrix lightVP = MatrixMultiply(lightView, lightProj);
+
+        // ---- HDR scene pass ----
+        BeginTextureMode(scene.rt);
+        ClearBackground(BLACK);
+        BeginMode3D(cam);
+        float t = (float)GetTime();
+        SetShaderValue(lit, locView, &cam.position, SHADER_UNIFORM_VEC3);
+        SetShaderValue(lit, locTime, &t, SHADER_UNIFORM_FLOAT);
+        SetShaderValueMatrix(lit, locLightVP, lightVP);
+        if (shadow.rt.id) {
+            int slot = 10;
+            rlEnableShader(lit.id);
+            rlActiveTextureSlot(slot);
+            rlEnableTexture(shadow.rt.depth.id);
+            rlSetUniform(locShadow, &slot, SHADER_UNIFORM_INT, 1);
+            rlActiveTextureSlot(0);
+        }
+        rlDisableBackfaceCulling();
+        rlDisableDepthMask();
+        DrawPart(sphere, MatrixMultiply(MatrixScale(600, 600, 600), MatrixTranslate(cam.position.x, cam.position.y, cam.position.z)), {1, 1, 1}, WHITE, P_SKY, 0);
+        rlEnableDepthMask();
+        rlEnableBackfaceCulling();
+        DrawScene(!firstPerson);
+        DrawEffects();
+        EndMode3D();
+        EndTextureMode();
+        if (shadow.rt.id) { rlActiveTextureSlot(10); rlDisableTexture(); rlActiveTextureSlot(0); }
+
+        // ---- ambient occlusion ----
+        if (cfg.ao) {
+            float tanHalf = tanf(cam.fovy * DEG2RAD * 0.5f), aspect = (float)rw / rh;
+            Vector2 proj = {tanHalf * aspect, tanHalf}, clip = {0.1f, 1500.0f};
+            BeginTextureMode(aoRT.rt);
+            BeginShaderMode(ssao);
+            SetShaderValue(ssao, lProj, &proj, SHADER_UNIFORM_VEC2);
+            SetShaderValue(ssao, lClip, &clip, SHADER_UNIFORM_VEC2);
+            Blit(scene.rt.depth, aoRT);
+            EndShaderMode();
+            EndTextureMode();
+        }
+
+        // ---- bloom ----
+        if (cfg.bloom) {
+            for (int i = 0; i < 5; i++) {
+                Texture2D src = i == 0 ? scene.rt.texture : bloom[i - 1].rt.texture;
+                Vector2 tx = {1.0f / src.width, 1.0f / src.height};
+                int pre = i == 0 ? 1 : 0;
+                BeginTextureMode(bloom[i].rt);
+                BeginShaderMode(down);
+                SetShaderValue(down, lDownTexel, &tx, SHADER_UNIFORM_VEC2);
+                SetShaderValue(down, lPre, &pre, SHADER_UNIFORM_INT);
+                Blit(src, bloom[i]);
+                EndShaderMode();
+                EndTextureMode();
+            }
+            for (int i = 3; i >= 0; i--) {
+                Texture2D src = bloom[i + 1].rt.texture;
+                Vector2 tx = {1.0f / src.width, 1.0f / src.height};
+                BeginTextureMode(bloom[i].rt);
+                BeginBlendMode(BLEND_ADDITIVE);
+                BeginShaderMode(up);
+                SetShaderValue(up, lUpTexel, &tx, SHADER_UNIFORM_VEC2);
+                Blit(src, bloom[i]);
+                EndShaderMode();
+                EndBlendMode();
+                EndTextureMode();
+            }
+        }
+
+        // ---- composite: AO, sun rays, bloom, tone mapping, grading ----
+        Vector3 sunPoint = Vector3Subtract(cam.position, Vector3Scale(lightDir, 1000));
+        Vector2 sp = GetWorldToScreenEx(sunPoint, cam, rw, rh);
+        Vector2 sunUV = {sp.x / rw, 1.0f - sp.y / rh};
+        Vector3 camF = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+        float sunVis = cfg.rays ? Clamp((Vector3DotProduct(camF, Vector3Negate(lightDir)) - 0.2f) / 0.5f, 0, 1) : 0;
+        Vector2 aoTexel = {1.0f / aoRT.w, 1.0f / aoRT.h}, res = {(float)rw, (float)rh};
+        int aoOn = cfg.ao, filmOn = cfg.film;
+        float bloomAmt = cfg.bloom ? 0.045f : 0.0f;
+        BeginTextureMode(ldr.rt);
+        BeginShaderMode(comp);
+        SetShaderValueTexture(comp, lAo, aoRT.rt.texture);
+        SetShaderValueTexture(comp, lBloom, bloom[0].rt.texture);
+        SetShaderValueTexture(comp, lDepth, scene.rt.depth);
+        SetShaderValue(comp, lAoTexel, &aoTexel, SHADER_UNIFORM_VEC2);
+        SetShaderValue(comp, lSun, &sunUV, SHADER_UNIFORM_VEC2);
+        SetShaderValue(comp, lSunVis, &sunVis, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(comp, lCTime, &t, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(comp, lRes, &res, SHADER_UNIFORM_VEC2);
+        SetShaderValue(comp, lAoOn, &aoOn, SHADER_UNIFORM_INT);
+        SetShaderValue(comp, lFilm, &filmOn, SHADER_UNIFORM_INT);
+        SetShaderValue(comp, lBloomAmt, &bloomAmt, SHADER_UNIFORM_FLOAT);
+        Blit(scene.rt.texture, ldr);
+        EndShaderMode();
+        EndTextureMode();
+
+        // ---- to the screen, with anti-aliasing ----
+        ClearBackground(BLACK);
+        if (cfg.aa) {
+            BeginShaderMode(fxaa);
+            Vector2 rcp = {1.0f / rw, 1.0f / rh};
+            SetShaderValue(fxaa, lRcp, &rcp, SHADER_UNIFORM_VEC2);
+        }
+        DrawTexturePro(ldr.rt.texture, {0, 0, (float)rw, -(float)rh}, {0, 0, (float)sw, (float)shh}, {0, 0}, 0, WHITE);
+        if (cfg.aa) EndShaderMode();
+
+        // ---- HUD ----
+        auto Text = [&](const char* s, float x, float y, float size, Color c, bool center = false) {
+            Vector2 m = MeasureTextEx(font, s, size, 1);
+            float px = center ? x - m.x / 2 : x;
+            DrawTextEx(font, s, {px + 2, y + 2}, size, 1, Fade(BLACK, 0.4f));
+            DrawTextEx(font, s, {px, y}, size, 1, c);
+        };
+        int mins = (int)(pl.time / 60);
+        float secs = fmodf(pl.time, 60);
+
+        for (auto& rv : remoteViews) {   // name tags
+            if (rv.dead) continue;
+            Vector3 head = Vector3Add(rv.pose.pos, {0, 1.25f, 0});
+            Vector3 toHead = Vector3Subtract(head, cam.position);
+            if (Vector3DotProduct(toHead, camF) <= 0 || Vector3Length(toHead) > 70) continue;
+            Vector2 sp2 = GetWorldToScreenEx(head, cam, sw, shh);
+            Text(rv.name.c_str(), sp2.x, sp2.y, 20, WHITE, true);
+        }
+
+        DrawRectangleRounded({16, 16, 210, 92}, 0.25f, 10, Fade(BLACK, 0.4f));
+        Text(TextFormat("%d:%05.2f", mins, secs), 30, 24, 40, WHITE);
+        Text(TextFormat("Deaths  %d", pl.deaths), 30, 72, 22, {255, 220, 220, 255});
+        if (cfg.showFps) Text(TextFormat("%d FPS", GetFPS()), 30, 116, 20, {200, 255, 200, 255});
+
+        int stage = pl.finished ? 8 : pl.checkpoint;
+        float bw = 300, bx = sw / 2.0f - bw / 2;
+        DrawRectangleRounded({bx - 16, 14, bw + 32, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
+        Text(TextFormat("Stage %d / 8", stage), sw / 2.0f, 20, 28, WHITE, true);
+        for (int i = 0; i < 8; i++) {
+            float seg = (bw - 7 * 6) / 8;
+            DrawRectangleRounded({bx + i * (seg + 6), 58, seg, 12}, 1.0f, 6, i < stage ? Color{90, 230, 130, 255} : Fade(WHITE, 0.25f));
+        }
+
+        if (client) {   // player list
+            struct Row { std::string name; int stage; bool fin; float time; bool me; };
+            std::vector<Row> rows = {{std::string(client->name) + " (you)", stage, pl.finished, pl.time, true}};
+            for (auto& rv : remoteViews) rows.push_back({rv.name, rv.finished ? 8 : rv.checkpoint, rv.finished, rv.time, false});
+            std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+                if (a.fin != b.fin) return a.fin;
+                if (a.fin) return a.time < b.time;
+                return a.stage > b.stage;
+            });
+            float lw = 270, lx = sw - lw - 16, ly = 16;
+            DrawRectangleRounded({lx, ly, lw, 44.0f + rows.size() * 26}, 0.12f, 10, Fade(BLACK, 0.4f));
+            Text(client->connected && client->serverName[0] ? client->serverName : "Players", lx + 14, ly + 10, 22, WHITE);
+            for (size_t i = 0; i < rows.size(); i++) {
+                float y = ly + 40 + i * 26;
+                Color c = rows[i].me ? Color{255, 230, 120, 255} : WHITE;
+                Text(rows[i].name.c_str(), lx + 14, y, 19, c);
+                const char* rt = rows[i].fin ? TextFormat("%d:%05.2f", (int)(rows[i].time / 60), fmodf(rows[i].time, 60))
+                                             : TextFormat("Stage %d", rows[i].stage);
+                Text(rt, lx + lw - 14 - MeasureTextEx(font, rt, 19, 1).x, y, 19, c);
+            }
+            if (!menuOpen) {
+                const char* status = client->full ? "That server is full"
+                                   : !client->connected ? TextFormat("Connecting to %s...", onlineMode == 1 ? "your server" : joinAddr.c_str())
+                                   : nullptr;
+                if (status) Text(status, sw / 2.0f, shh - 34.0f, 20, WHITE, true);
+            }
+        }
+
+        announceTimer -= frame;
+        if (announceTimer > 0 && !announceText.empty()) {
+            float aw = MeasureTextEx(font, announceText.c_str(), 26, 1).x + 60, a = fminf(1.0f, announceTimer);
+            DrawRectangleRounded({sw / 2.0f - aw / 2, 150, aw, 70}, 0.3f, 10, Fade({20, 24, 34, 255}, 0.85f * a));
+            Text("Announcement", sw / 2.0f, 158, 18, Fade({255, 210, 90, 255}, a), true);
+            Text(announceText.c_str(), sw / 2.0f, 182, 26, Fade(WHITE, a), true);
+        }
+        if (toastTimer > 0) Text(toastText, sw / 2.0f, 100 - (1.8f - toastTimer) * 6, 44, Fade({120, 255, 160, 255}, fminf(1.0f, toastTimer * 2)), true);
+        if (pl.dead > 0) Text("Respawning...", sw / 2.0f, shh / 2.0f - 20, 36, WHITE, true);
+        if (shiftLock) Text("Shift lock", 30, cfg.showFps ? 140.0f : 116.0f, 20, WHITE);
+
+        if (showHelp && !menuOpen) {
+            DrawRectangleRounded({16, (float)shh - 160, 400, 144}, 0.15f, 10, Fade(BLACK, 0.4f));
+            const char* lines[] = {"WASD  move", "Space  jump (hold to keep jumping)", "Right mouse  look around",
+                                   "Shift  shift lock    Scroll  zoom", "R  reset    H  hide this    Esc  menu"};
+            for (int i = 0; i < 5; i++) Text(lines[i], 30, shh - 150.0f + i * 26, 20, WHITE);
+        }
+
+        if (pl.finished && !menuOpen) {
+            float w = 520, h = 230, x = sw / 2.0f - w / 2, y = shh / 2.0f - h / 2;
+            DrawRectangleRounded({x, y, w, h}, 0.15f, 10, Fade(BLACK, 0.7f));
+            Text("You beat the obby!", sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
+            Text(TextFormat("Time %d:%05.2f      Deaths %d", mins, secs, pl.deaths), sw / 2.0f, y + 110, 28, WHITE, true);
+            Text("Press Enter to play again", sw / 2.0f, y + 165, 24, LIGHTGRAY, true);
+        }
+
+        // ---- Esc menu ----
+        if (menuOpen) {
+            ui.Begin();
+            DrawRectangle(0, 0, sw, shh, Fade(BLACK, 0.45f));
+            float W = 860, H = 620, X = sw / 2.0f - W / 2, Y = std::max(8.0f, shh / 2.0f - H / 2);
+            DrawRectangleRounded({X, Y, W, H}, 0.06f, 10, {22, 25, 32, 240});
+            ui.Label("Paused", X + 24, Y + 20, 32);
+            bool admin = client && client->connected && client->isAdmin;
+            if (menuPage == 2 && !admin) menuPage = 1;
+
+            float bx2 = X + 20, by = Y + 80;
+            if (ui.Button({bx2, by, 170, 44}, "Resume")) {
+                menuOpen = false;
+                if (shiftBeforeMenu) { shiftLock = true; DisableCursor(); }
+                SaveSettings();
+            }
+            if (ui.Button({bx2, by + 56, 170, 44}, "Settings", menuPage == 0)) menuPage = 0;
+            if (ui.Button({bx2, by + 112, 170, 44}, "Online", menuPage == 1)) menuPage = 1;
+            if (ui.Button({bx2, by + 168, 170, 44}, "Discord", menuPage == 3)) menuPage = 3;
+            float nb = by + 224;
+            if (admin) { if (ui.Button({bx2, nb, 170, 44}, "Admin", menuPage == 2)) menuPage = 2; nb += 56; }
+            if (ui.Button({bx2, nb, 170, 44}, "Restart run")) { FullReset(); menuOpen = false; }
+            if (ui.Button({bx2, Y + H - 64, 170, 44}, "Quit game")) quit = true;
+
+            float cx = X + 220, cy = Y + 76, cw = W - 244, rh2 = 33;
+            DrawRectangleRounded({cx - 10, Y + 70, cw + 20, H - 90}, 0.04f, 8, Fade(WHITE, 0.04f));
+            if (menuPage == 0) {
+                float row = cy;
+                auto R = [&]() { Rectangle rr = {cx + 6, row, cw - 12, rh2}; row += rh2 + 3; return rr; };
+                ui.Slider(R(), "Render resolution", cfg.renderScale, 0.5f, 1.0f, TextFormat("%d%%", (int)roundf(cfg.renderScale * 100)), 1);
+                cfg.renderScale = roundf(cfg.renderScale * 20) / 20;
+                ui.Choice(R(), "Shadows", cfg.shadows, SHADOW_NAMES, 3);
+                ui.Toggle(R(), "Ambient occlusion", cfg.ao);
+                ui.Toggle(R(), "Bloom (glow)", cfg.bloom);
+                ui.Toggle(R(), "Sun rays", cfg.rays);
+                ui.Toggle(R(), "Vignette and film grain", cfg.film);
+                ui.Toggle(R(), "Anti-aliasing", cfg.aa);
+                ui.Slider(R(), "Field of view", cfg.fov, 50, 100, TextFormat("%d", (int)roundf(cfg.fov)), 2);
+                ui.Slider(R(), "Mouse sensitivity", cfg.sens, 0.2f, 3.0f, TextFormat("%.1fx", cfg.sens), 3);
+                if (ui.Choice(R(), "Max FPS", cfg.fpsCap, FPS_NAMES, 5)) SetTargetFPS(FPS_CAPS[cfg.fpsCap]);
+                if (ui.Toggle(R(), "VSync", cfg.vsync)) { if (cfg.vsync) SetWindowState(FLAG_VSYNC_HINT); else ClearWindowState(FLAG_VSYNC_HINT); }
+                if (ui.Toggle(R(), "Fullscreen", cfg.fullscreen)) ToggleBorderlessWindowed();
+                ui.Toggle(R(), "Show FPS", cfg.showFps);
+            } else if (menuPage == 1) {
+                if (net::Now() - browser.lastScan > 6) browser.Scan(port);
+                float row = cy + 4;
+                Color good = {120, 230, 150, 255}, bad = {255, 170, 150, 255};
+                std::string state = onlineMode == 0 ? "Offline: playing alone"
+                                  : onlineMode == 1 ? "Hosting \"" + std::string(client && client->serverName[0] ? client->serverName : cfg.serverName.c_str()) + "\""
+                                  : client && client->connected ? "In \"" + std::string(client->serverName) + "\""
+                                  : client && client->refusedLocked ? "That server is locked right now"
+                                  : "Trying to reach " + joinAddr + "...";
+                ui.Label(state.c_str(), cx + 6, row, 24, onlineMode ? good : WHITE);
+                row += 40;
+
+                ui.Label("Your name", cx + 6, row + 7);
+                if (ui.TextBox({cx + 160, row, 220, 34}, nameEdit, 10, 15, "Player") && !nameEdit.empty()) { cfg.name = nameEdit; SaveSettings(); }
+                if (onlineMode) ui.Label("used next time you go online", cx + 392, row + 9, 16, Fade(WHITE, 0.5f));
+                row += 42;
+                ui.Label("Server name", cx + 6, row + 7);
+                if (ui.TextBox({cx + 160, row, cw - 166, 34}, serverEdit, 12, 31, "My server") && !serverEdit.empty()) {
+                    cfg.serverName = serverEdit;
+                    SaveSettings();
+                    if (onlineMode == 1 && client) client->SendAdmin(net::CMD_RENAME, net::EVERYONE, 0, 0, 0, 0, cfg.serverName.c_str());
+                }
+                row += 48;
+
+                if (ui.Button({cx + 6, row, 150, 40}, "Play offline", onlineMode == 0)) { GoOffline(); FullReset(); }
+                if (ui.Button({cx + 166, row, 150, 40}, onlineMode == 1 ? "Hosting" : "Host a game", onlineMode == 1) && onlineMode != 1) StartHost();
+                if (ui.Button({cx + 326, row, 150, 40}, "Copy invite", false, onlineMode != 0 && !InviteAddress().empty())) {
+                    SetClipboardText(InviteText().c_str());
+                    Toast("Invite copied: paste it in Discord");
+                }
+                row += 52;
+
+                if (ui.Toggle({cx + 6, row, cw - 12, 34}, "Let players join over the internet", cfg.internet)) {
+                    SaveSettings();
+                    if (onlineMode == 1) { if (cfg.internet) mapper.Start(port); else mapper.Stop(); }
+                }
+                row += 40;
+
+                if (onlineMode == 1) {
+                    std::string lan = lanAddrs.empty() ? "" : lanAddrs[0];
+                    ui.Label("Same Wi-Fi:", cx + 6, row + 7, 20, LIGHTGRAY);
+                    ui.Label(lan.empty() ? "no network found" : lan.c_str(), cx + 130, row + 7);
+                    row += 34;
+                    if (cfg.internet) {
+                        auto st = mapper.GetState();
+                        std::string ip = mapper.PublicIp(), msg = mapper.Message();
+                        ui.Label("Internet:", cx + 6, row + 7, 20, LIGHTGRAY);
+                        ui.Label(st == portmap::Mapper::OPEN && !ip.empty() ? ip.c_str() : st == portmap::Mapper::WORKING ? "setting up..." : "not reachable",
+                                 cx + 130, row + 7);
+                        row += 32;
+                        if (!msg.empty() && st != portmap::Mapper::OPEN) {
+                            std::string a = msg, b;
+                            if (ui.Width(a.c_str(), 16) > cw - 20) {
+                                size_t cut = a.rfind(' ', a.size() / 2 + 10);
+                                if (cut != std::string::npos) { b = a.substr(cut + 1); a = a.substr(0, cut); }
+                            }
+                            ui.Label(a.c_str(), cx + 6, row, 16, bad);
+                            if (!b.empty()) ui.Label(b.c_str(), cx + 6, row + 19, 16, bad);
+                            row += 42;
+                        }
+                    }
+                }
+
+                row += 6;
+                ui.Label("Games on your network", cx + 6, row + 6, 22);
+                if (ui.Button({cx + cw - 110, row, 104, 32}, "Refresh")) browser.Scan(port);
+                row += 40;
+                int shown = 0;
+                for (auto& g : browser.found) {
+                    if (shown == 3) break;
+                    bool mine = onlineMode == 1 && g.address == "127.0.0.1";
+                    if (mine) continue;
+                    DrawRectangleRounded({cx + 6, row, cw - 12, 36}, 0.25f, 8, Fade(WHITE, 0.06f));
+                    ui.Label(g.name.c_str(), cx + 18, row + 8);
+                    ui.Label(TextFormat("%d/%d%s", g.players, g.maxPlayers, g.locked ? "  locked" : ""), cx + cw - 230, row + 9, 18, LIGHTGRAY);
+                    if (ui.Button({cx + cw - 100, row + 3, 88, 30}, "Join", false, !g.locked)) { joinEdit = g.address; StartJoin(g.address); }
+                    row += 42;
+                    shown++;
+                }
+                if (!shown) { ui.Label(net::Now() - browser.lastScan < 1.5 ? "Looking..." : "No other games found on your network.", cx + 18, row, 18, Fade(WHITE, 0.55f)); row += 30; }
+
+                row += 6;
+                ui.TextBox({cx + 6, row, cw - 130, 38}, joinEdit, 11, 63, "or type an address, like 203.0.113.7");
+                bool enterJoin = ui.activeText == 11 && IsKeyPressed(KEY_ENTER);
+                if ((ui.Button({cx + cw - 112, row, 106, 38}, "Join") || enterJoin) && !joinEdit.empty()) StartJoin(joinEdit);
+                row += 46;
+                if (!onlineError.empty()) ui.Label(onlineError.c_str(), cx + 6, row, 18, bad);
+                else if (client && client->full) ui.Label("That server is full.", cx + 6, row, 18, bad);
+            } else if (menuPage == 2) {
+                float row = cy + 4;
+                ui.Label(TextFormat("Admin: %s", client->serverName), cx + 6, row, 24, {255, 210, 90, 255});
+                row += 40;
+                bool lockv = client->serverLocked;
+                if (ui.Toggle({cx + 6, row, cw - 12, 34}, "Lock the server (no new players can join)", lockv))
+                    client->SendAdmin(net::CMD_LOCK, net::EVERYONE, 0, 0, 0, lockv ? 1 : 0);
+                row += 44;
+                if (ui.Button({cx + 6, row, 190, 36}, "Bring everyone here"))
+                    client->SendAdmin(net::CMD_BRING, net::EVERYONE, pl.pos.x, pl.pos.y + 0.05f, pl.pos.z);
+                if (ui.Button({cx + 206, row, 190, 36}, "Restart everyone")) client->SendAdmin(net::CMD_RESET_ALL);
+                if (ui.Button({cx + 406, row, 150, 36}, "Unban all")) { client->SendAdmin(net::CMD_UNBAN_ALL); Toast("Everyone is unbanned"); }
+                row += 50;
+                ui.Label("Announce", cx + 6, row + 7);
+                ui.TextBox({cx + 120, row, cw - 240, 34}, announceEdit, 13, 60, "A message everyone sees");
+                bool enterAnn = ui.activeText == 13 && IsKeyPressed(KEY_ENTER);
+                if ((ui.Button({cx + cw - 110, row, 104, 34}, "Send") || enterAnn) && !announceEdit.empty()) {
+                    client->SendAdmin(net::CMD_ANNOUNCE, net::EVERYONE, 0, 0, 0, 0, announceEdit.c_str());
+                    announceEdit.clear();
+                }
+                row += 52;
+                ui.Label("Players", cx + 6, row, 22);
+                row += 34;
+                if (remoteViews.empty()) ui.Label("No one else is here yet.", cx + 6, row, 18, Fade(WHITE, 0.55f));
+                for (auto& rv : remoteViews) {
+                    if (row > Y + H - 62) break;
+                    DrawRectangleRounded({cx + 6, row - 2, cw - 12, 38}, 0.25f, 8, Fade(WHITE, 0.06f));
+                    ui.Label(rv.name.c_str(), cx + 18, row + 8);
+                    ui.Label(rv.finished ? "Finished" : TextFormat("Stage %d", rv.checkpoint), cx + 190, row + 9, 18, LIGHTGRAY);
+                    float b0 = cx + cw - 6 - 4 * 80;
+                    if (ui.Button({b0, row + 1, 74, 32}, "Go to")) { pl.pos = Vector3Add(rv.pose.pos, {0, 0.05f, 0}); pl.vel = {0, 0, 0}; }
+                    if (ui.Button({b0 + 80, row + 1, 74, 32}, "Bring")) client->SendAdmin(net::CMD_BRING, (uint8_t)rv.id, pl.pos.x, pl.pos.y + 0.05f, pl.pos.z);
+                    if (ui.Button({b0 + 160, row + 1, 74, 32}, "Kick")) client->SendAdmin(net::CMD_KICK, (uint8_t)rv.id);
+                    if (ui.Button({b0 + 240, row + 1, 74, 32}, "Ban")) client->SendAdmin(net::CMD_BAN, (uint8_t)rv.id);
+                    row += 44;
+                }
+            } else {
+                float row = cy + 4;
+                ui.Label("Discord", cx + 6, row, 24);
+                row += 40;
+                if (ui.Toggle({cx + 6, row, cw - 12, 34}, "Show Sky Obby in my Discord status", cfg.discordOn)) SaveSettings();
+                row += 42;
+                ui.Label("Status:", cx + 6, row + 4, 20, LIGHTGRAY);
+                ui.Label(presence.status.c_str(), cx + 90, row + 4, 20, presence.Ready() ? Color{120, 230, 150, 255} : WHITE);
+                row += 38;
+                ui.Label("Application ID", cx + 6, row + 7);
+                if (ui.TextBox({cx + 170, row, cw - 176, 34}, discordEdit, 14, 22, "paste it here")) {
+                    std::string digits;
+                    for (char c : discordEdit) if (c >= '0' && c <= '9') digits += c;
+                    discordEdit = digits;
+                    cfg.discordAppId = digits;
+                    SaveSettings();
+                }
+                row += 50;
+                const char* help[] = {
+                    "Setting up (once, free):",
+                    "1. Open the Discord developer page and click New Application.",
+                    "2. Name it Sky Obby. That's the name friends see in your status.",
+                    "3. Copy the Application ID from General Information and paste it above.",
+                    "",
+                    "While you're in a game, your status shows a Join button, and you can invite",
+                    "friends with the + button in a Discord chat. Their Sky Obby must be open.",
+                    "Friends who join you get the ID automatically, so invites work for them too.",
+                };
+                for (auto h : help) { ui.Label(h, cx + 6, row, 17, h[0] == 'S' ? WHITE : Fade(WHITE, 0.7f)); row += 22; }
+                row += 12;
+                if (ui.Button({cx + 6, row, 250, 38}, "Open Discord developer page")) OpenURL("https://discord.com/developers/applications");
+                if (ui.Button({cx + 266, row, 210, 38}, "Copy invite message", false, onlineMode != 0 && !InviteAddress().empty())) {
+                    SetClipboardText(InviteText().c_str());
+                    Toast("Invite copied: paste it in Discord");
+                }
+            }
+        }
+        EndDrawing();
+    }
+
+    SaveSettings();
+    GoOffline();
+    FreeRT(scene); FreeRT(aoRT); FreeRT(ldr);
+    for (auto& b : bloom) FreeRT(b);
+    MakeShadowMap(shadow, 0);
+    UnloadModel(cube);
+    UnloadModel(sphere);
+    UnloadModel(tube);
+    CloseWindow();
+    return 0;
+}

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Sky Obby
+Comment=Multiplayer 3D obstacle course
+Exec=skyobby
+Icon=skyobby
+Terminal=false
+Categories=Game;ActionGame;
