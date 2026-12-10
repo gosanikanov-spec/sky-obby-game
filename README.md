@@ -13,13 +13,15 @@ push crates, ride conveyor belts and race your friends to the golden finish.
   backwards conveyor belt
 - Snappy obby-style movement, flings, and a character that falls apart when you die
 - A realistic human player model, bent at its joints every frame to walk, run, jump and
-  tumble, with procedural skin, T-shirt, jeans, sneakers, hair and a face
+  tumble, with procedural skin, T-shirt, jeans, sneakers, hair and a face; it breaks
+  apart at the joints when you die
 - A molten lava sea with drifting cooled plates and glowing cracks, embers rising from it,
   glowing smoke over it and its orange light on everything above
 - Craggy rock spires and floating islands, swaying grass, weathered stone, and a sky with
   drifting clouds
 - Physically based lighting, soft sun shadows, ambient occlusion, bloom, sun rays and
   procedural materials
+- Graphics quality setting (Low, Medium, High) in the Esc menu for slower computers
 - Multiplayer for up to 12 players, a list of games on your network, server names and an
   admin panel for the host
 - Optional internet hosting (UPnP / NAT-PMP port mapping) and Discord status with Join
