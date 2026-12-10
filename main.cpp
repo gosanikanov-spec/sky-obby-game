@@ -17,6 +17,7 @@
 #include "net.h"
 #include "portmap.h"
 #include "discord.h"
+#include "body_mesh.h"
 #include <csignal>
 #include <vector>
 #include <cmath>
@@ -24,6 +25,9 @@
 #include <thread>
 #include <algorithm>
 #include <string>
+#include <map>
+#include <cstring>
+#include <cstdint>
 
 // ---------- tuning ----------
 static const float G = 72.0f;
@@ -40,7 +44,7 @@ static const float SHADOW_HALF = 36.0f;
 enum Kind { NORMAL, BOUNCE, FALLING, CONVEYOR, CHECKPOINT, GOAL, WALL, KILL };
 enum Pattern {
     P_CONCRETE = 0, P_LAVA = 1, P_NEON = 2, P_SKY = 3, P_CLOUD = 4, P_PLASTIC = 5, P_SKIN = 6, P_FABRIC = 7,
-    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16
+    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18
 };
 
 struct Platform {
@@ -96,8 +100,6 @@ static std::vector<Crate> crates;
 static std::vector<Solid> solids;
 static std::vector<Particle> particles;
 static std::vector<Piece> pieces;
-static std::vector<std::vector<Blob>> clouds;
-static std::vector<Blob> rocks;
 static Player pl;
 static float worldTime = 0;
 static float toastTimer = 0;
@@ -540,10 +542,12 @@ static void UpdateEffects(float dt) {
 static const char* LIT_VS = R"(#version 330
 in vec3 vertexPosition;
 in vec3 vertexNormal;
+in vec4 vertexColor;
 uniform mat4 mvp;
 uniform mat4 matModel;
 uniform mat4 matNormal;
 uniform float taper;
+out vec4 vcol;
 out vec3 fragPos;
 out vec3 fragNormal;
 out vec3 localPos;
@@ -556,6 +560,7 @@ void main() {
     fragNormal = normalize(vec3(matNormal * vec4(n, 0.0)));
     localPos = p;
     localNormal = n;
+    vcol = vertexColor;
     gl_Position = mvp * vec4(p, 1.0);
 })";
 
@@ -564,6 +569,8 @@ in vec3 fragPos;
 in vec3 fragNormal;
 in vec3 localPos;
 in vec3 localNormal;
+in vec4 vcol;
+uniform vec3 shirtCol, pantsCol, shoeCol, hairCol;
 uniform vec4 colDiffuse;
 uniform vec3 viewPos;
 uniform vec3 lightDir;
@@ -592,17 +599,53 @@ float fbm(vec3 p) {
     return s;
 }
 
+vec2 hash2(vec2 p) { p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3))); return fract(sin(p) * 43758.5453); }
+// Distance to the nearest cell border of a slowly shifting cellular pattern (cooled lava plates).
+float cellEdge(vec2 x, float t) {
+    vec2 n = floor(x), f = fract(x), mg = vec2(0.0), mr = vec2(0.0);
+    float md = 8.0;
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+        vec2 g = vec2(i, j), o = 0.5 + 0.45 * sin(t + 6.2831 * hash2(n + g)), r = g + o - f;
+        float d = dot(r, r);
+        if (d < md) { md = d; mr = r; mg = g; }
+    }
+    md = 8.0;
+    for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {
+        vec2 g = mg + vec2(i, j), o = 0.5 + 0.45 * sin(t + 6.2831 * hash2(n + g)), r = g + o - f;
+        if (dot(mr - r, mr - r) > 1e-5) md = min(md, dot(0.5 * (mr + r), normalize(r - mr)));
+    }
+    return md;
+}
+
+// Sky: deep blue overhead, pale haze at the horizon, warm lava glow below it, a bright halo around the sun.
 vec3 skyBase(vec3 d) {
-    vec3 zen = vec3(0.05, 0.16, 0.52), hor = vec3(0.42, 0.58, 0.80);
-    vec3 c = mix(hor, zen, pow(clamp(d.y, 0.0, 1.0), 0.45));
-    c = mix(c, vec3(0.55, 0.26, 0.14), smoothstep(0.0, 0.3, -d.y));
+    float y = max(d.y, 0.0);
+    vec3 c = mix(vec3(0.66, 0.68, 0.72), vec3(0.09, 0.23, 0.58), pow(y, 0.5));
+    c = mix(c, vec3(0.78, 0.46, 0.32), smoothstep(0.14, -0.04, d.y) * 0.55);
+    c = mix(c, vec3(0.42, 0.15, 0.06), smoothstep(0.0, -0.35, d.y));
     float s = max(dot(d, -lightDir), 0.0);
-    c += vec3(1.0, 0.62, 0.32) * pow(s, 6.0) * 0.55 + vec3(1.0, 0.85, 0.6) * pow(s, 48.0) * 1.2;
-    return c * 1.15;
+    c += vec3(1.0, 0.68, 0.38) * pow(s, 8.0) * 0.5 + vec3(1.0, 0.86, 0.62) * pow(s, 80.0) * 1.1;
+    return c * 1.1;
+}
+float cloudField(vec2 p) {
+    vec2 w = vec2(fbm(vec3(p * 0.35, 1.3)), fbm(vec3(p * 0.35 + 7.1, 4.7)));
+    return fbm(vec3(p + w * 1.6, time * 0.006)) * 0.75 + fbm(vec3(p * 3.1 + w, 2.0)) * 0.25;
 }
 vec3 sky(vec3 d) {
     float s = max(dot(d, -lightDir), 0.0);
-    return skyBase(d) + vec3(1.0, 0.9, 0.75) * smoothstep(0.99955, 0.9998, s) * 80.0;
+    vec3 c = skyBase(d);
+    if (d.y > 0.0) {   // a layer of clouds lit from the sun's side and from the lava below
+        vec2 p = d.xz / (d.y + 0.06) * 0.9 + vec2(time * 0.006, time * 0.003);
+        float n = cloudField(p);
+        float cov = smoothstep(0.5, 0.78, n);
+        vec2 toSun = normalize(-lightDir.xz + 1e-4) * 0.12;
+        float lit = clamp(0.55 + (n - cloudField(p + toSun)) * 3.5, 0.0, 1.0);
+        vec3 cc = mix(vec3(0.42, 0.45, 0.55), vec3(1.25, 1.12, 0.98), lit);
+        cc += vec3(1.0, 0.75, 0.45) * pow(s, 5.0) * (1.0 - smoothstep(0.5, 0.95, n)) * 1.4;   // bright edges near the sun
+        cc = mix(cc, cc * vec3(1.15, 0.8, 0.65), smoothstep(0.25, 0.0, d.y) * 0.5);
+        c = mix(c, cc, cov * smoothstep(0.0, 0.2, d.y) * 0.95);
+    }
+    return c + vec3(1.0, 0.9, 0.75) * smoothstep(0.99955, 0.9998, s) * 80.0;
 }
 
 const vec2 DISK[12] = vec2[](vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696, 0.457), vec2(-0.203, 0.621),
@@ -655,14 +698,20 @@ void main() {
         float f = fbm(lp * 2.5), g = fbm(lp * 14.0);
         albedo = base * (0.7 + 0.4 * f) * (0.9 + 0.15 * g);
         rough = 0.85; h = g * 0.6 + f * 0.4; bump = 0.006;
-    } else if (pattern == 13) {
+    } else if (pattern == 13) {   // grass on a slab of soil and rock
         float f = fbm(lp * 2.5), g = fbm(lp * 14.0);
-        albedo = vec3(0.17, 0.165, 0.16) * (0.7 + 0.5 * f);
-        rough = 0.85; h = g; bump = 0.006;
-        float moss = smoothstep(0.55, 0.85, gn.y) * smoothstep(0.2, 0.4, fbm(lp * 1.3) + 0.3);
-        float blades = fbm(lp * vec3(60.0, 4.0, 60.0));
-        albedo = mix(albedo, base * (0.5 + 0.8 * blades), moss);
-        rough = mix(rough, 0.75, moss); h = mix(h, blades, moss);
+        vec3 rock = vec3(0.2, 0.19, 0.18) * (0.6 + 0.6 * f) * (0.85 + 0.3 * g);
+        float top = smoothstep(0.55, 0.85, gn.y);
+        float depth = objSize.y * 0.5 - lp.y;
+        float soil = (1.0 - top) * smoothstep(0.4, 0.12, depth + (fbm(lp * 6.0) - 0.5) * 0.2);
+        float patchy = fbm(lp * 0.35), clump = fbm(lp * 3.0), blade = noise(lp * vec3(260.0, 8.0, 260.0)), fine = noise(lp * 90.0);
+        vec3 grass = base * mix(vec3(0.7, 0.9, 0.55), vec3(1.3, 1.1, 0.5), smoothstep(0.42, 0.7, patchy));
+        grass *= (0.5 + 0.65 * clump) * (0.55 + 0.75 * blade) * (0.9 + 0.2 * fine);
+        float dirt = smoothstep(0.64, 0.74, fbm(lp * 0.9 + 3.0)) * top;
+        grass = mix(grass, vec3(0.2, 0.14, 0.09) * (0.7 + 0.6 * fine), dirt * 0.85);
+        vec3 soilC = vec3(0.22, 0.15, 0.1) * (0.7 + 0.6 * g);
+        albedo = mix(mix(rock, soilC, soil), grass, top);
+        rough = mix(0.88, 0.72, top); h = mix(g, blade * 0.6 + clump * 0.4, top); bump = mix(0.006, 0.004, top);
     } else if (pattern == 10) {
         float b = fbm(lp * vec3(2.0, 60.0, 2.0));
         metal = 0.85; rough = 0.28 + 0.18 * b; h = b; bump = 0.0015;
@@ -699,15 +748,61 @@ void main() {
         float strata = 0.5 + 0.5 * sin(lp.y * 0.6 + f * 6.0);
         albedo = base * (0.55 + 0.5 * f) * (0.8 + 0.3 * g) * (0.85 + 0.2 * strata);
         rough = 0.92; h = f * 0.7 + g * 0.3; bump = 2.5;
-    } else if (pattern == 1) {
+    } else if (pattern == 1) {   // molten lava: dark cooled plates drifting on glowing rivers
+        vec2 q = fragPos.xz * 0.3;
+        vec2 warp = vec2(fbm(vec3(q * 0.4, time * 0.02)), fbm(vec3(q * 0.4 + 5.2, time * 0.02)));
+        q += warp * 1.4 + vec2(0.0, time * 0.02);
+        float big = fbm(vec3(fragPos.xz * 0.012, time * 0.008));
+        float grit = fbm(vec3(fragPos.xz * 1.1, 0.0));
+        float e = cellEdge(q, time * 0.15) + (grit - 0.5) * 0.06;
+        float w = 0.03 + 0.1 * smoothstep(0.5, 0.72, big);
+        float crack = 1.0 - smoothstep(0.0, w, e);
+        float blur = smoothstep(0.04, 0.25, length(fwidth(q)));   // far away the cracks blend into an even glow
+        crack = mix(crack, w * 2.2, blur);
+        float pool = smoothstep(0.72, 0.82, big + grit * 0.05) * 0.62;
+        float temp = clamp(max(crack, pool) * (0.85 + 0.15 * sin(time * 1.7 + big * 30.0)), 0.0, 1.0);
+        vec3 hot = mix(vec3(1.4, 0.1, 0.01), vec3(6.0, 1.3, 0.12), smoothstep(0.25, 0.7, temp));
+        hot = mix(hot, vec3(12.0, 6.0, 1.6), smoothstep(0.75, 1.0, temp));
+        float rim = smoothstep(w * 2.0, 0.0, e) * (1.0 - crack);
+        albedo = mix(vec3(0.035, 0.03, 0.028) * (0.55 + 0.9 * grit), vec3(0.08, 0.02, 0.0), temp);
+        emit = hot * smoothstep(0.05, 0.4, temp) + vec3(0.9, 0.08, 0.01) * rim * 0.25;
+        rough = mix(0.92, 0.4, temp);
+        h = smoothstep(0.0, 0.25, e) * (1.0 - pool) + grit * 0.4; bump = 0.25;
+    } else if (pattern == 17) {   // cliff rock: layered strata, cracks, moss on ledges, scorched near the lava
         vec3 wp = fragPos;
-        float a = fbm(vec3(wp.xz * 0.05, time * 0.03));
-        float b = fbm(vec3(wp.xz * 0.22 + a * 2.0, time * 0.05));
-        float crack = 1.0 - smoothstep(0.0, 0.025, abs(b - 0.5));
-        float heat = smoothstep(0.5, 0.8, a);
-        albedo = vec3(0.03, 0.022, 0.02); rough = 0.85;
-        emit = vec3(7.0, 1.6, 0.25) * (crack * 0.7 + heat * heat * 0.35) + vec3(0.12, 0.02, 0.004);
-        h = -crack; bump = 0.6;
+        float f = fbm(wp * 0.35), g = fbm(wp * 2.2), k = fbm(wp * 9.0);
+        float strata = 0.5 + 0.5 * sin(wp.y * 3.2 + f * 5.0);
+        float ridge = 1.0 - abs(fbm(wp * 0.9) * 2.0 - 1.0);
+        albedo = base * (0.55 + 0.45 * f) * (0.8 + 0.3 * strata) * (0.85 + 0.3 * g);
+        float scorch = smoothstep(-7.0, -11.5, wp.y);
+        albedo = mix(albedo, vec3(0.05, 0.04, 0.035), scorch * 0.85);
+        float moss = smoothstep(0.6, 0.9, gn.y) * smoothstep(0.35, 0.55, fbm(wp * 0.6)) * (1.0 - scorch);
+        albedo = mix(albedo, vec3(0.16, 0.24, 0.07) * (0.6 + 0.8 * k), moss);
+        rough = mix(0.9, 0.8, moss); h = ridge * 0.5 + g * 0.35 + k * 0.15; bump = 0.18;
+        emit = vec3(1.2, 0.12, 0.01) * scorch * smoothstep(0.7, 0.85, ridge) * 0.35;
+    } else if (pattern == 18) {   // player body: skin, shirt, pants, shoes and hair, split along the region fields
+        vec4 m = vcol;
+        float shoe = step(0.5, m.b), pants = step(0.5, m.g) * (1.0 - shoe);
+        float shirt = step(0.5, m.r) * (1.0 - pants) * (1.0 - shoe), hair = step(0.5, m.a) * (1.0 - shirt);
+        float skin = (1.0 - shoe) * (1.0 - pants) * (1.0 - shirt) * (1.0 - hair);
+        vec3 q = localPos;
+        float fine = fbm(q * 140.0), weave = fbm(q * 18.0), pore = fbm(q * 90.0);
+        float denim = fbm(q * vec3(60.0, 500.0, 60.0));
+        float strand = fbm(vec3(q.x * 320.0, q.y * 30.0, q.z * 320.0));
+        float sole = step(0.9, m.b);
+        vec3 skinC = base * (0.93 + 0.12 * pore) * mix(vec3(1.0), vec3(1.06, 0.94, 0.92), smoothstep(0.4, 0.7, weave));
+        vec3 shirtC = pow(shirtCol, vec3(2.2)) * (0.88 + 0.12 * fine) * (0.9 + 0.18 * weave);
+        vec3 pantsC = pow(pantsCol, vec3(2.2)) * (0.75 + 0.35 * denim) * (0.9 + 0.2 * weave);
+        vec3 shoeC = mix(pow(shoeCol, vec3(2.2)), vec3(0.8, 0.8, 0.78), sole) * (0.9 + 0.1 * fine);
+        vec3 hairC = pow(hairCol, vec3(2.2)) * (0.55 + 0.9 * strand);
+        float hem = (1.0 - smoothstep(0.0, 0.07, abs(m.r - 0.5))) * shirt;
+        float belt = smoothstep(0.5, 0.52, m.g) * (1.0 - smoothstep(0.66, 0.7, m.g)) * pants;
+        albedo = skinC * skin + shirtC * shirt + pantsC * pants + shoeC * shoe + hairC * hair;
+        albedo *= 1.0 - hem * 0.3;
+        albedo = mix(albedo, vec3(0.035, 0.028, 0.022), belt);
+        rough = skin * 0.5 + (shirt + pants) * 0.9 + shoe * mix(0.55, 0.9, sole) + hair * 0.45;
+        sss = skin; h = skin * pore + (shirt + pants) * fine + hair * strand + shoe * fine;
+        bump = skin * 0.0005 + (shirt + pants) * 0.0003 + hair * 0.0007 + shoe * 0.0002;
     } else if (pattern == 2) {
         emit = base * 5.0 * (0.85 + 0.15 * sin(time * 5.0)); albedo = base * 0.2; rough = 0.3;
     } else if (pattern == 16) {
@@ -750,11 +845,23 @@ void main() {
     vec3 Fr = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdV, 5.0);
     vec3 env = mix(skyBase(reflect(-V, n)), irr, clamp(rough * 1.2, 0.0, 1.0));
     vec3 ambient = (1.0 - Fr) * (1.0 - metal) * albedo * irr + Fr * env;
+    if (pattern != 1) {   // glow from the lava sea below, stronger on undersides and close to it
+        float above = max(fragPos.y + 11.5, 0.0);
+        float flick = 0.85 + 0.3 * noise(vec3(fragPos.xz * 0.15, time * 1.2));
+        vec3 lavaLight = vec3(1.0, 0.3, 0.06) * 1.3 * exp(-above * 0.1) * (0.25 + 0.75 * max(-n.y, 0.0)) * flick;
+        direct += kd * albedo * lavaLight;
+    }
     vec3 c = direct + ambient * edgeAO + emit;
 
+    // Height fog: thick, glowing smoke low over the lava, a thin blue haze higher up.
+    vec3 rd = -V;
     float dist = length(viewPos - fragPos);
-    float fogAmt = 1.0 - exp(-max(dist - 30.0, 0.0) * 0.0026);
-    finalColor = vec4(mix(c, skyBase(-V), fogAmt), 1.0);
+    float hb = 0.06, ry = abs(rd.y) < 1e-3 ? 1e-3 : rd.y;
+    float fogInt = 0.0022 * exp(-hb * viewPos.y) * (1.0 - exp(-hb * ry * dist)) / (hb * ry);
+    float fogAmt = 1.0 - exp(-fogInt - max(dist - 60.0, 0.0) * 0.0008);
+    float low = smoothstep(2.0, -11.5, fragPos.y);
+    vec3 fogCol = mix(skyBase(rd), vec3(0.62, 0.2, 0.07) * (0.8 + 0.4 * noise(vec3(fragPos.xz * 0.05, time * 0.2))), low * 0.6);
+    finalColor = vec4(mix(c, fogCol, clamp(fogAmt, 0.0, 1.0)), 1.0);
 })";
 
 static const char* DEPTH_VS = R"(#version 330
@@ -876,12 +983,15 @@ void main() {
             illum += (texture(depthTex, tc).r >= 0.99999 ? 1.0 : 0.0) * decay;
             decay *= 0.965;
         }
-        c += vec3(1.0, 0.8, 0.55) * illum / 40.0 * 0.9 * sunVis;
+        c += vec3(1.0, 0.8, 0.55) * illum / 40.0 * 0.45 * sunVis;
     }
     c += texture(bloomTex, uv).rgb * bloomAmt;
-    c = aces(c * 0.85);
+    c = aces(c * 0.8);
     c = pow(c, vec3(1.0 / 2.2));
-    c = c * vec3(1.03, 1.0, 0.96) + vec3(-0.01, 0.0, 0.02) * (1.0 - c);
+    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(vec3(lum), c, 1.12);                                    // a little more color
+    c = mix(c, c * c * (3.0 - 2.0 * c), 0.35);                      // gentle S-curve for contrast
+    c = c * vec3(1.03, 1.0, 0.95) + vec3(-0.01, 0.0, 0.025) * (1.0 - c);   // warm highlights, cool shadows
     if (film == 1) {
         vec2 q = uv - 0.5;
         c *= 1.0 - dot(q, q) * 0.6;
@@ -981,11 +1091,110 @@ static Mesh MakeTube(int slices) {
     return m;
 }
 
+// ---- procedural rock meshes: a finely divided sphere pushed in and out by layered noise ----
+static float Hash3i(int x, int y, int z, int seed) {
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u + (uint32_t)z * 2246822519u + (uint32_t)seed * 3266489917u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= h >> 16;
+    return (h & 0xffffff) / 16777215.0f;
+}
+static float VNoise(Vector3 p, int seed) {
+    int ix = (int)floorf(p.x), iy = (int)floorf(p.y), iz = (int)floorf(p.z);
+    float fx = p.x - ix, fy = p.y - iy, fz = p.z - iz;
+    fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy); fz = fz * fz * (3 - 2 * fz);
+    auto L = [](float a, float b, float t) { return a + (b - a) * t; };
+    float c[2][2][2];
+    for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) for (int d = 0; d < 2; d++) c[a][b][d] = Hash3i(ix + a, iy + b, iz + d, seed);
+    return L(L(L(c[0][0][0], c[1][0][0], fx), L(c[0][1][0], c[1][1][0], fx), fy),
+             L(L(c[0][0][1], c[1][0][1], fx), L(c[0][1][1], c[1][1][1], fx), fy), fz);
+}
+static float Fbm3(Vector3 p, int oct, int seed) {
+    float a = 0.5f, sum = 0;
+    for (int i = 0; i < oct; i++) { sum += a * VNoise(p, seed + i * 17); p = Vector3Scale(p, 2.03f); a *= 0.5f; }
+    return sum;
+}
+static float Ridged3(Vector3 p, int oct, int seed) {
+    float a = 0.5f, sum = 0;
+    for (int i = 0; i < oct; i++) { float n = 1 - fabsf(VNoise(p, seed + i * 31) * 2 - 1); sum += a * n * n; p = Vector3Scale(p, 2.1f); a *= 0.5f; }
+    return sum;
+}
+
+// island = true: a flat top and a rough cone hanging below it, for the rock under a platform.
+static Mesh MakeRock(int seed, bool island) {
+    std::vector<Vector3> v;
+    std::vector<unsigned short> tri;
+    const float t = (1 + sqrtf(5.0f)) / 2;
+    Vector3 base[12] = {{-1, t, 0}, {1, t, 0}, {-1, -t, 0}, {1, -t, 0}, {0, -1, t}, {0, 1, t}, {0, -1, -t}, {0, 1, -t},
+                        {t, 0, -1}, {t, 0, 1}, {-t, 0, -1}, {-t, 0, 1}};
+    for (auto& b : base) v.push_back(Vector3Normalize(b));
+    unsigned short f[60] = {0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
+                            3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1};
+    tri.assign(f, f + 60);
+    for (int level = 0; level < 5; level++) {
+        std::vector<unsigned short> next;
+        std::map<std::pair<int, int>, unsigned short> mid;
+        auto Mid = [&](int a, int b) {
+            auto key = std::make_pair(std::min(a, b), std::max(a, b));
+            auto it = mid.find(key);
+            if (it != mid.end()) return it->second;
+            v.push_back(Vector3Normalize(Vector3Add(v[a], v[b])));
+            return mid[key] = (unsigned short)(v.size() - 1);
+        };
+        for (size_t i = 0; i < tri.size(); i += 3) {
+            int a = tri[i], b = tri[i + 1], c = tri[i + 2];
+            unsigned short ab = Mid(a, b), bc = Mid(b, c), ca = Mid(c, a);
+            unsigned short add[12] = {(unsigned short)a, ab, ca, (unsigned short)b, bc, ab, (unsigned short)c, ca, bc, ab, bc, ca};
+            next.insert(next.end(), add, add + 12);
+        }
+        tri.swap(next);
+    }
+    std::vector<Vector3> pos(v.size());
+    for (size_t i = 0; i < v.size(); i++) {
+        Vector3 d = v[i];
+        float n = Fbm3(Vector3Scale(d, 1.7f), 5, seed), r = Ridged3(Vector3Add(Vector3Scale(d, 3.2f), {5.1f, 0, 2.3f}), 4, seed + 7);
+        if (island) {
+            Vector3 q = d;
+            if (d.y > 0) q.y = d.y * 0.12f;
+            else { float k = 0.35f + 0.65f * (1 + d.y); q.x *= k; q.z *= k; }
+            float amp = d.y > 0 ? 0.08f : 0.22f + 0.2f * -d.y;
+            pos[i] = Vector3Scale(q, 1 + amp * ((n - 0.5f) * 1.6f + (r - 0.3f) * 0.9f));
+        } else {
+            pos[i] = Vector3Scale(d, 0.78f + 0.42f * n + 0.32f * r);
+        }
+    }
+    std::vector<Vector3> nrm(v.size(), {0, 0, 0});
+    for (size_t i = 0; i < tri.size(); i += 3) {
+        Vector3 a = pos[tri[i]], b = pos[tri[i + 1]], c = pos[tri[i + 2]];
+        Vector3 fn = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a));
+        for (int k = 0; k < 3; k++) nrm[tri[i + k]] = Vector3Add(nrm[tri[i + k]], fn);
+    }
+    Mesh m = {};
+    m.vertexCount = (int)pos.size();
+    m.triangleCount = (int)tri.size() / 3;
+    m.vertices = (float*)MemAlloc(m.vertexCount * 3 * sizeof(float));
+    m.normals = (float*)MemAlloc(m.vertexCount * 3 * sizeof(float));
+    m.indices = (unsigned short*)MemAlloc(tri.size() * sizeof(unsigned short));
+    for (int i = 0; i < m.vertexCount; i++) {
+        Vector3 nn = Vector3Normalize(nrm[i]);
+        m.vertices[i * 3] = pos[i].x; m.vertices[i * 3 + 1] = pos[i].y; m.vertices[i * 3 + 2] = pos[i].z;
+        m.normals[i * 3] = nn.x; m.normals[i * 3 + 1] = nn.y; m.normals[i * 3 + 2] = nn.z;
+    }
+    // icosahedron faces wind clockwise here; flip so the outside faces out
+    for (size_t i = 0; i < tri.size(); i += 3) { m.indices[i] = tri[i]; m.indices[i + 1] = tri[i + 2]; m.indices[i + 2] = tri[i + 1]; }
+    UploadMesh(&m, false);
+    return m;
+}
+
+struct RockInst { Vector3 pos, scale; float yaw; int model; Color color; };
+static Model rockModels[4];   // 0-2 boulders and spires, 3 island underside
+static std::vector<RockInst> scenery;
+
 static void SetPassShader() {
     Shader s = depthPass ? depthSh : lit;
     cube.materials[0].shader = s;
     sphere.materials[0].shader = s;
     tube.materials[0].shader = s;
+    for (auto& r : rockModels) if (r.meshCount) r.materials[0].shader = s;
 }
 
 static void DrawPart(Model& mdl, Matrix m, Vector3 size, Color c, int pattern, int isBox, float taper = 1.0f) {
@@ -1043,82 +1252,116 @@ static Matrix Basis(Vector3 X, Vector3 Y, Vector3 Z) {
 
 static Vector3 Swing(float a, float splay = 0) { return Vector3Normalize({splay, -cosf(a), sinf(a)}); }
 
-// A rotation whose Y axis points along dir, with Z kept as close to fwd as possible.
-static Matrix AlongY(Vector3 dir, Vector3 fwd) {
-    Vector3 Y = Vector3Normalize(dir);
-    Vector3 X = Vector3CrossProduct(Y, fwd);
-    if (Vector3Length(X) < 1e-4f) X = Vector3CrossProduct(Y, {1, 0, 0});
-    X = Vector3Normalize(X);
-    return Basis(X, Y, Vector3CrossProduct(X, Y));
-}
-
 static Color Mix(Color a, Color b, float t) {
     return {(unsigned char)(a.r + (b.r - a.r) * t), (unsigned char)(a.g + (b.g - a.g) * t), (unsigned char)(a.b + (b.b - a.b) * t), 255};
 }
 
-// Hand: palm, four fingers in two curled segments, thumb. Y runs from wrist to fingertips,
-// out points away from the body (the back of the hand), fwd is the body's forward direction.
-static void DrawHand(Vector3 wrist, Vector3 Y, Vector3 out, Vector3 fwd, Color skin, float curl) {
-    Vector3 X = Vector3Normalize(Vector3Subtract(out, Vector3Scale(Y, Vector3DotProduct(out, Y))));
-    Vector3 Z = Vector3Normalize(Vector3CrossProduct(X, Y));
-    if (Vector3DotProduct(Z, fwd) < 0) Z = Vector3Negate(Z);
-    auto At = [&](float x, float y, float z) { return Vector3Add(wrist, Vector3Add(Vector3Scale(X, x), Vector3Add(Vector3Scale(Y, y), Vector3Scale(Z, z)))); };
-    Matrix rot = Basis(X, Y, Z);
-    Ellipsoid(At(0, 0.012f, 0), {0.02f, 0.026f, 0.03f}, skin, P_SKIN, rot);            // wrist
-    Ellipsoid(At(0.002f, 0.052f, 0), {0.019f, 0.05f, 0.045f}, skin, P_SKIN, rot);      // palm
-    Ellipsoid(At(-0.008f, 0.04f, 0.026f), {0.016f, 0.034f, 0.02f}, skin, P_SKIN, rot); // thumb pad
-    float lens[4] = {0.072f, 0.082f, 0.078f, 0.062f};
-    for (int i = 0; i < 4; i++) {
-        float off = (1.5f - i) * 0.0215f;   // index finger toward the front
-        Vector3 k = At(0, 0.098f - fabsf(i - 1.3f) * 0.006f, off);
-        float c1 = 0.25f + curl, c2 = 0.45f + curl * 1.4f;
-        Vector3 d1 = Vector3Normalize(Vector3Subtract(Vector3Scale(Y, cosf(c1)), Vector3Scale(X, sinf(c1))));
-        Vector3 d2 = Vector3Normalize(Vector3Subtract(Vector3Scale(Y, cosf(c1 + c2)), Vector3Scale(X, sinf(c1 + c2))));
-        Vector3 mid = Vector3Add(k, Vector3Scale(d1, lens[i] * 0.55f));
-        Vector3 tip = Vector3Add(mid, Vector3Scale(d2, lens[i] * 0.45f));
-        float r = i == 3 ? 0.0085f : 0.0098f;
-        Capsule(k, mid, r, r * 0.92f, skin, P_SKIN);
-        Capsule(mid, tip, r * 0.92f, r * 0.8f, skin, P_SKIN);
+// ---- the player body: an embedded human mesh, bent at its joints every frame ----
+// Bones: 0 pelvis, 1 chest, 2 head, 3/4 thigh, 5/6 shin, 7/8 foot, 9/10 upper arm, 11/12 forearm
+// (the first of each pair is the -x side). Each vertex follows one or two bones.
+struct BodyRig {
+    bool ready = false;
+    std::vector<Vector3> rest, restN;
+    std::vector<unsigned char> b0, b1;
+    std::vector<float> w1;
+    Mesh mesh{};
+    Model model{};
+};
+static BodyRig body;
+static const float BODY_S = 1.80f / 1.76f;   // the model is 1.76 m; players are 1.8 m
+static Vector3 BodyLocal(Vector3 v) { return {v.x * BODY_S, v.y * BODY_S - 0.9f, v.z * BODY_S}; }
+// joints, in model coordinates
+static const Vector3 J_HIP = {0.092f, 0.86f, 0.0f}, J_KNEE = {0.095f, 0.48f, 0.0f}, J_ANKLE = {0.1f, 0.085f, -0.01f};
+static const Vector3 J_WAIST = {0, 1.08f, 0}, J_NECK = {0, 1.5f, -0.01f};
+static const Vector3 J_SHOULDER = {0.2f, 1.4f, -0.01f}, J_ELBOW = {0.3f, 1.08f, -0.02f}, J_WRIST = {0.365f, 0.86f, 0.0f};
+static Vector3 Side(Vector3 j, float side) { return {j.x * side, j.y, j.z}; }
+static float Smooth(float a, float b, float x) { float t = Clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+
+static void LoadBody() {
+    int n = BODY_VERTS;
+    body.rest.resize(n); body.restN.assign(n, {0, 0, 0});
+    body.b0.resize(n); body.b1.resize(n); body.w1.resize(n);
+    std::vector<Vector3> raw(n);
+    for (int i = 0; i < n; i++) raw[i] = {BODY_V[i * 3], BODY_V[i * 3 + 1], BODY_V[i * 3 + 2]};
+    for (int t = 0; t < BODY_TRIS; t++) {
+        int a = BODY_I[t * 3], b = BODY_I[t * 3 + 1], c = BODY_I[t * 3 + 2];
+        Vector3 fn = Vector3CrossProduct(Vector3Subtract(raw[b], raw[a]), Vector3Subtract(raw[c], raw[a]));
+        body.restN[a] = Vector3Add(body.restN[a], fn); body.restN[b] = Vector3Add(body.restN[b], fn); body.restN[c] = Vector3Add(body.restN[c], fn);
     }
-    Vector3 tb = At(-0.012f, 0.03f, 0.034f);
-    Vector3 tm = Vector3Add(tb, Vector3Add(Vector3Scale(Y, 0.03f), Vector3Add(Vector3Scale(Z, 0.02f), Vector3Scale(X, -0.012f))));
-    Vector3 tt = Vector3Add(tm, Vector3Add(Vector3Scale(Y, 0.028f), Vector3Add(Vector3Scale(Z, 0.006f), Vector3Scale(X, -0.016f))));
-    Capsule(tb, tm, 0.0125f, 0.011f, skin, P_SKIN);
-    Capsule(tm, tt, 0.011f, 0.009f, skin, P_SKIN);
+    body.mesh = {};
+    body.mesh.vertexCount = n;
+    body.mesh.triangleCount = BODY_TRIS;
+    body.mesh.vertices = (float*)MemAlloc(n * 3 * sizeof(float));
+    body.mesh.normals = (float*)MemAlloc(n * 3 * sizeof(float));
+    body.mesh.colors = (unsigned char*)MemAlloc(n * 4);
+    body.mesh.indices = (unsigned short*)MemAlloc(BODY_TRIS * 3 * sizeof(unsigned short));
+    memcpy(body.mesh.indices, BODY_I, BODY_TRIS * 3 * sizeof(unsigned short));
+    for (int i = 0; i < n; i++) {
+        Vector3 v = raw[i], nn = Vector3Normalize(body.restN[i]);
+        body.restN[i] = nn;
+        float side = v.x < 0 ? -1.0f : 1.0f, ax = fabsf(v.x);
+        int s = v.x < 0 ? 0 : 1;
+        bool arm = (v.y < 1.27f && ax > 0.185f) || (v.y >= 1.27f && v.y < 1.47f && ax > 0.2f);
+        bool leg = !arm && v.y < 0.98f;
+        // bone weights
+        int b0 = 0, b1 = 0; float w = 0;
+        if (arm) {
+            Vector3 sh = Side(J_SHOULDER, side), el = Side(J_ELBOW, side);
+            Vector3 dir = Vector3Normalize(Vector3Subtract(el, sh));
+            float d = Vector3DotProduct(Vector3Subtract(v, el), dir);
+            if (d > -0.05f) { b0 = 9 + s; b1 = 11 + s; w = Smooth(-0.05f, 0.05f, d); }
+            else { b0 = 1; b1 = 9 + s; w = Smooth(-0.07f, 0.06f, Vector3DotProduct(Vector3Subtract(v, sh), dir)); }
+        } else if (leg) {
+            if (v.y > 0.6f) { b0 = 0; b1 = 3 + s; w = Smooth(0.94f, 0.7f, v.y) * Smooth(0.0f, 0.05f, ax); }
+            else if (v.y > 0.2f) { b0 = 3 + s; b1 = 5 + s; w = Smooth(0.53f, 0.43f, v.y); }
+            else { b0 = 5 + s; b1 = 7 + s; w = Smooth(0.13f, 0.06f, v.y); }
+        } else {
+            if (v.y < 1.4f) { b0 = 0; b1 = 1; w = Smooth(0.98f, 1.2f, v.y); }
+            else { b0 = 1; b1 = 2; w = Smooth(1.47f, 1.56f, v.y); }
+        }
+        body.b0[i] = b0; body.b1[i] = b1; body.w1[i] = w;
+        // clothing regions, stored as smooth fields; the shader draws each border where its field crosses 0.5
+        auto F = [](float d, float k) { return (unsigned char)(Clamp(0.5f + d * k, 0, 1) * 255); };
+        float r = sqrtf(v.x * v.x + (v.z + 0.01f) * (v.z + 0.01f));
+        float collar = fmaxf(r - (0.075f + 0.3f * fmaxf(v.z - 0.03f, 0.0f)), 1.43f - v.y);   // round neckline, a little lower in front
+        collar = fminf(collar, 1.49f - v.y);
+        float shirt = arm ? v.y - 1.21f : fminf(v.y - 1.0f, collar);
+        float pants = arm ? -1.0f : 1.0f - v.y;
+        float shoe = arm ? -1.0f : 0.105f - v.y;
+        float hairline = 1.585f + 0.11f * Smooth(-0.03f, 0.08f, v.z);
+        float hair = v.y > 1.5f ? v.y - hairline : -1.0f;
+        unsigned char* c = body.mesh.colors + i * 4;
+        c[0] = F(shirt, 12); c[1] = F(pants, 12); c[2] = F(shoe, 5); c[3] = F(hair, 25);
+        // clothes and hair sit slightly off the skin
+        float puff = 0.006f * Smooth(-0.01f, 0.01f, shirt) + 0.005f * Smooth(-0.01f, 0.01f, pants) + 0.006f * Smooth(-0.02f, 0.0f, shoe)
+                   + 0.008f * Smooth(-0.005f, 0.02f, hair);
+        body.rest[i] = BodyLocal(Vector3Add(v, Vector3Scale(nn, puff)));
+    }
+    UploadMesh(&body.mesh, true);
+    body.model = LoadModelFromMesh(body.mesh);
+    body.ready = true;
 }
 
-// A smooth body section with an oval cross-section (wider than deep), narrowing by k from a to b.
-static void OvalTube(Matrix rot, Vector3 a, Vector3 b, float rx, float rz, float k, Color c, int pattern) {
-    Vector3 d = Vector3Subtract(b, a);
-    float len = Vector3Length(d);
-    Vector3 Y = Vector3Scale(d, 1.0f / len);
-    Vector3 X = Vector3Transform({1, 0, 0}, rot), Z = Vector3Transform({0, 0, 1}, rot);
-    Vector3 mid = Vector3Scale(Vector3Add(a, b), 0.5f);
-    Matrix m = {};
-    m.m0 = X.x * rx; m.m1 = X.y * rx; m.m2 = X.z * rx;
-    m.m4 = Y.x * len; m.m5 = Y.y * len; m.m6 = Y.z * len;
-    m.m8 = Z.x * rz; m.m9 = Z.y * rz; m.m10 = Z.z * rz;
-    m.m12 = mid.x; m.m13 = mid.y; m.m14 = mid.z; m.m15 = 1;
-    DrawPart(tube, m, {rx, len, rz}, c, pattern, 0, k);
+static Matrix AboutJoint(Vector3 j, Matrix r) {
+    return MatrixMultiply(MatrixMultiply(MatrixTranslate(-j.x, -j.y, -j.z), r), MatrixTranslate(j.x, j.y, j.z));
 }
 
-// The character is about 1.8 m tall with adult proportions: the hip joints sit at the pose
-// position, the soles 0.91 m below and the top of the head 0.9 m above.
+static int locShirt, locPants, locShoe, locHair;
+
 static void DrawCharacter(const Pose& p, const Look& lk) {
     Matrix rot = MatrixRotateY(p.facing);
     if (p.tumbling) rot = MatrixMultiply(rot, MatrixRotate(p.tAxis, p.tAngle));
 
     float s = sinf(p.walk), c = cosf(p.walk), amt = p.amt;
-    float legL = 0, legR = 0, kneeL = 0.06f, kneeR = 0.06f, armL = 0.04f, armR = 0.04f, elbow = 0.18f, splay = 0.1f;
-    float bob = 0, twist = 0, lean = 0, sway = 0, curl = 0.15f;
+    float legL = 0, legR = 0, kneeL = 0.06f, kneeR = 0.06f, armL = 0.04f, armR = 0.04f, elbow = 0.18f, splay = 0.0f;
+    float bob = 0, twist = 0, lean = 0, sway = 0;
     if (p.tumbling) {
         float f = worldTime * 18;
         legL = sinf(f) * 0.9f; legR = -sinf(f) * 0.9f; kneeL = kneeR = 0.6f;
-        armL = 2.2f + sinf(f * 1.3f); armR = 2.2f - sinf(f * 1.1f); splay = 0.5f; curl = 0.5f;
+        armL = 2.2f + sinf(f * 1.3f); armR = 2.2f - sinf(f * 1.1f); splay = 0.4f;
     } else if (!p.grounded) {
-        if (p.vy > 0) { legL = 0.75f; kneeL = 1.25f; legR = -0.15f; kneeR = 0.35f; armL = armR = 2.6f; elbow = 0.25f; splay = 0.2f; lean = -0.05f; }
-        else { legL = 0.3f; kneeL = 0.6f; legR = -0.1f; kneeR = 0.45f; armL = armR = 1.7f; elbow = 0.35f; splay = 0.5f; lean = 0.08f; }
-        curl = 0.05f;
+        if (p.vy > 0) { legL = 0.75f; kneeL = 1.25f; legR = -0.15f; kneeR = 0.35f; armL = armR = 2.6f; elbow = 0.25f; splay = 0.1f; lean = -0.05f; }
+        else { legL = 0.3f; kneeL = 0.6f; legR = -0.1f; kneeR = 0.45f; armL = armR = 1.7f; elbow = 0.35f; splay = 0.4f; lean = 0.08f; }
     } else {
         legL = s * 0.6f * amt; legR = -s * 0.6f * amt;
         kneeL = 0.06f + fmaxf(0.0f, -c) * 0.85f * amt;
@@ -1129,133 +1372,67 @@ static void DrawCharacter(const Pose& p, const Look& lk) {
         twist = s * 0.14f * amt;                         // shoulders turn against the hips
         sway = c * 0.012f * amt;                         // weight shifts over the standing foot
         lean = 0.07f * amt;
-        curl = 0.15f + 0.2f * amt;
     }
-    float breathe = (p.grounded && amt < 0.1f) ? sinf(worldTime * 2.2f) * 0.004f : 0;
+    float breathe = (p.grounded && amt < 0.1f) ? sinf(worldTime * 2.2f) * 0.006f : 0;
 
-    // Two frames: hips (legs, pelvis) and chest (torso, arms, head), which twists and leans at the waist.
+    // bone transforms in body space (hips at the origin), then into the world
+    Matrix bone[13];
+    bone[0] = MatrixRotateY(-twist * 0.5f);
+    bone[1] = MatrixMultiply(AboutJoint(BodyLocal(J_WAIST), MatrixMultiply(MatrixRotateY(twist), MatrixRotateX(lean + breathe))), bone[0]);
+    bone[2] = MatrixMultiply(AboutJoint(BodyLocal(J_NECK), MatrixRotateX(-lean * 0.7f - breathe)), bone[1]);
+    for (int k = 0; k < 2; k++) {
+        float side = k ? 1.0f : -1.0f;
+        // the model's +x side is the character's left, which the old code animated with the "L" values
+        float lg = k ? legL : legR, kn = k ? kneeL : kneeR, a = k ? armL : armR;
+        bone[3 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_HIP, side)), MatrixRotateX(-lg)), bone[0]);
+        bone[5 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_KNEE, side)), MatrixRotateX(kn)), bone[3 + k]);
+        bone[7 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_ANKLE, side)), MatrixRotateX((lg - kn) * 0.5f - kn * 0.3f)), bone[5 + k]);
+        bone[9 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_SHOULDER, side)), MatrixMultiply(MatrixRotateZ(side * splay), MatrixRotateX(-a))), bone[1]);
+        bone[11 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_ELBOW, side)), MatrixRotateX(-elbow)), bone[9 + k]);
+    }
     Vector3 root = Vector3Add(p.pos, Vector3Transform({sway, bob, 0}, rot));
-    Matrix hipRot = MatrixMultiply(MatrixRotateY(-twist * 0.5f), rot);
-    Matrix chestRot = MatrixMultiply(MatrixMultiply(MatrixRotateY(twist * 0.5f), MatrixRotateX(lean)), rot);
-    Vector3 waist = {0, 0.12f, 0};
-    auto H = [&](Vector3 v) { return Vector3Add(root, Vector3Transform(v, hipRot)); };
-    auto C = [&](Vector3 v) { return Vector3Add(Vector3Add(root, Vector3Transform(waist, hipRot)), Vector3Transform(Vector3Subtract(v, waist), chestRot)); };
-    Vector3 fwdC = Vector3Transform({0, 0, 1}, chestRot), fwdH = Vector3Transform({0, 0, 1}, hipRot);
+    Matrix world = MatrixMultiply(rot, MatrixTranslate(root.x, root.y, root.z));
 
-    Color skin = lk.skin, shade = Mix(skin, {120, 60, 50, 255}, 0.25f);
-    Color lips = Mix(skin, {168, 84, 82, 255}, 0.5f), white = {238, 236, 230, 255};
-    Color iris = {78, 56, 36, 255}, dark = {14, 12, 12, 255}, belt = {46, 34, 26, 255}, buckle = {170, 170, 175, 255};
-    Color shirtDark = Mix(lk.shirt, {0, 0, 0, 255}, 0.18f), shoeDark = Mix(lk.shoe, {0, 0, 0, 255}, 0.3f);
-
-    // ---- legs: thigh, calf, ankle, sneaker ----
-    for (int side = -1; side <= 1; side += 2) {
-        float lg = side < 0 ? legL : legR, kn = side < 0 ? kneeL : kneeR;
-        Vector3 hip = {side * 0.095f, 0, 0};
-        Vector3 thighDir = Swing(lg, side * 0.03f), shinDir = Swing(lg - kn, side * 0.015f);
-        Vector3 knee = Vector3Add(hip, Vector3Scale(thighDir, 0.42f));
-        Vector3 ankle = Vector3Add(knee, Vector3Scale(shinDir, 0.41f));
-        Matrix thighRot = MatrixMultiply(AlongY(Vector3Negate(thighDir), {0, 0, 1}), hipRot);
-        Matrix shinRot = MatrixMultiply(AlongY(Vector3Negate(shinDir), {0, 0, 1}), hipRot);
-        Capsule(H(hip), H(knee), 0.088f, 0.062f, lk.pants, P_FABRIC);
-        Ellipsoid(H(Vector3Lerp(hip, knee, 0.3f)), {0.08f, 0.16f, 0.084f}, lk.pants, P_FABRIC, thighRot);
-        Capsule(H(knee), H(ankle), 0.06f, 0.05f, lk.pants, P_FABRIC);
-        Vector3 back = Vector3Transform({0, 0, -1}, AlongY(Vector3Negate(shinDir), {0, 0, 1}));
-        Ellipsoid(H(Vector3Add(Vector3Lerp(knee, ankle, 0.3f), Vector3Scale(back, 0.014f))), {0.06f, 0.12f, 0.062f}, lk.pants, P_FABRIC, shinRot);
-        Ellipsoid(H(Vector3Add(ankle, Vector3Scale(shinDir, -0.03f))), {0.056f, 0.03f, 0.058f}, lk.pants, P_FABRIC, shinRot);   // hem
-
-        Matrix footRot = MatrixMultiply(MatrixRotateX(-(lg - kn) * 0.5f), hipRot);
-        Vector3 a = H(ankle);
-        auto F = [&](float x, float y, float z) { return Vector3Add(a, Vector3Transform({x * side, y, z}, footRot)); };
-        Ellipsoid(F(0, -0.035f, 0.045f), {0.05f, 0.045f, 0.12f}, lk.shoe, P_FABRIC, footRot);          // upper
-        Ellipsoid(F(0, -0.035f, -0.03f), {0.047f, 0.05f, 0.058f}, lk.shoe, P_FABRIC, footRot);         // heel
-        Ellipsoid(F(0.004f, -0.05f, 0.125f), {0.047f, 0.03f, 0.068f}, lk.shoe, P_FABRIC, footRot);     // toe box
-        Ellipsoid(F(0, -0.005f, 0.075f), {0.027f, 0.016f, 0.062f}, shoeDark, P_FABRIC, MatrixMultiply(MatrixRotateX(0.32f), footRot));  // tongue
-        for (int k = 0; k < 3; k++)
-            Ellipsoid(F(0, 0.004f - k * 0.013f, 0.05f + k * 0.03f), {0.024f, 0.0035f, 0.006f}, white, P_FABRIC, MatrixMultiply(MatrixRotateX(0.32f), footRot));   // laces
-        Ellipsoid(F(0, -0.069f, 0.048f), {0.055f, 0.015f, 0.148f}, white, P_RUBBER, footRot);           // sole
+    if (body.ready) {
+        float* vp = body.mesh.vertices;
+        float* np = body.mesh.normals;
+        for (int i = 0; i < BODY_VERTS; i++) {
+            const Matrix& A = bone[body.b0[i]];
+            const Matrix& B = bone[body.b1[i]];
+            float w = body.w1[i], u = 1 - w;
+            Vector3 v = body.rest[i], nn = body.restN[i];
+            Vector3 pa = Vector3Transform(v, A), pb = Vector3Transform(v, B);
+            Vector3 na = {A.m0 * nn.x + A.m4 * nn.y + A.m8 * nn.z, A.m1 * nn.x + A.m5 * nn.y + A.m9 * nn.z, A.m2 * nn.x + A.m6 * nn.y + A.m10 * nn.z};
+            Vector3 nb = {B.m0 * nn.x + B.m4 * nn.y + B.m8 * nn.z, B.m1 * nn.x + B.m5 * nn.y + B.m9 * nn.z, B.m2 * nn.x + B.m6 * nn.y + B.m10 * nn.z};
+            vp[i * 3] = pa.x * u + pb.x * w; vp[i * 3 + 1] = pa.y * u + pb.y * w; vp[i * 3 + 2] = pa.z * u + pb.z * w;
+            np[i * 3] = na.x * u + nb.x * w; np[i * 3 + 1] = na.y * u + nb.y * w; np[i * 3 + 2] = na.z * u + nb.z * w;
+        }
+        UpdateMeshBuffer(body.mesh, 0, vp, BODY_VERTS * 3 * sizeof(float), 0);
+        UpdateMeshBuffer(body.mesh, 2, np, BODY_VERTS * 3 * sizeof(float), 0);
+        body.model.meshes[0] = body.mesh;
+        body.model.materials[0].shader = depthPass ? depthSh : lit;
+        if (!depthPass) {
+            auto Set = [](int loc, Color col) { Vector3 v = {col.r / 255.0f, col.g / 255.0f, col.b / 255.0f}; SetShaderValue(lit, loc, &v, SHADER_UNIFORM_VEC3); };
+            Set(locShirt, lk.shirt); Set(locPants, lk.pants); Set(locShoe, lk.shoe); Set(locHair, lk.hair);
+        }
+        DrawPart(body.model, world, {1, 1, 1}, lk.skin, P_BODY, 0);
     }
 
-    // ---- pelvis, seat, belt ----
-    Ellipsoid(H({0, 0.025f, 0}), {0.165f, 0.13f, 0.105f}, lk.pants, P_FABRIC, hipRot);
-    for (int side = -1; side <= 1; side += 2)
-        Ellipsoid(H({side * 0.062f, -0.025f, -0.045f}), {0.088f, 0.1f, 0.075f}, lk.pants, P_FABRIC, hipRot);   // seat
-    Ellipsoid(H({0, 0.125f, 0}), {0.157f, 0.024f, 0.108f}, belt, P_PLASTIC, hipRot);
-    Box(H({0, 0.125f, 0.108f}), {0.04f, 0.032f, 0.008f}, buckle, 0, P_METAL);
-
-    // ---- torso: waist, rib cage, chest, shoulders, collar ----
-    float b = breathe;
-    OvalTube(chestRot, C({0, 0.1f, 0}), C({0, 0.34f, 0}), 0.146f, 0.1f, 1.1f, lk.shirt, P_FABRIC);
-    Ellipsoid(C({0, 0.135f, 0}), {0.153f, 0.04f, 0.107f}, lk.shirt, P_FABRIC, chestRot);              // hem over the belt
-    Ellipsoid(C({0, 0.39f + b, 0.006f}), {0.166f, 0.17f, 0.118f}, lk.shirt, P_FABRIC, chestRot);      // rib cage and chest
-    for (int side = -1; side <= 1; side += 2) {
-        Ellipsoid(C({side * 0.085f, 0.43f + b, -0.045f}), {0.085f, 0.1f, 0.06f}, lk.shirt, P_FABRIC, chestRot);     // shoulder blade
-        Ellipsoid(C({side * 0.08f, 0.535f + b, -0.014f}), {0.1f, 0.042f, 0.066f}, lk.shirt, P_FABRIC,
-                  MatrixMultiply(MatrixRotateZ(-side * 0.32f), chestRot));                                                // trapezius, sloping down
+    // eyes and eyebrows follow the head
+    Matrix head = MatrixMultiply(bone[2], world);
+    Matrix headRot = head; headRot.m12 = headRot.m13 = headRot.m14 = 0;
+    auto Hd = [&](float x, float y, float z) { return Vector3Transform(BodyLocal({x, y, z}), head); };
+    Color white = {236, 234, 228, 255}, iris = {78, 56, 36, 255}, dark = {14, 12, 12, 255};
+    for (int k = -1; k <= 1; k += 2) {
+        float x = 0.031f * k;
+        Ellipsoid(Hd(x, 1.648f, 0.087f), {0.0118f, 0.0098f, 0.009f}, white, P_EYE, headRot);
+        Ellipsoid(Hd(x, 1.648f, 0.0948f), {0.0056f, 0.0056f, 0.0022f}, iris, P_EYE, headRot);
+        Ellipsoid(Hd(x, 1.648f, 0.0966f), {0.0026f, 0.0026f, 0.0008f}, dark, P_EYE, headRot);
+        Ellipsoid(Hd(x, 1.6575f, 0.0885f), {0.0132f, 0.0048f, 0.0088f}, lk.skin, P_SKIN, headRot);   // upper lid
+        Ellipsoid(Hd(x * 1.05f, 1.671f, 0.092f), {0.019f, 0.0036f, 0.006f}, lk.hair, P_HAIR,
+                  MatrixMultiply(MatrixRotateZ(-k * 0.12f), headRot));                                // brow
     }
-    Ellipsoid(C({0, 0.49f + b, -0.004f}), {0.18f, 0.06f, 0.1f}, lk.shirt, P_FABRIC, chestRot);          // shoulder line
-    Ellipsoid(C({0, 0.57f + b, 0.004f}), {0.066f, 0.018f, 0.06f}, shirtDark, P_FABRIC, chestRot);     // collar
-
-    // ---- arms: deltoid, sleeve, biceps, forearm, hand ----
-    for (int side = -1; side <= 1; side += 2) {
-        float a = side < 0 ? armL : armR;
-        Vector3 sh = {side * 0.183f, 0.49f + b, -0.005f};
-        Vector3 upDir = Swing(a, side * splay), loDir = Swing(a + elbow, side * splay * 0.6f);
-        Vector3 el = Vector3Add(sh, Vector3Scale(upDir, 0.29f));
-        Vector3 wr = Vector3Add(el, Vector3Scale(loDir, 0.25f));
-        Matrix upRot = MatrixMultiply(AlongY(Vector3Negate(upDir), {0, 0, 1}), chestRot);
-        Matrix loRot = MatrixMultiply(AlongY(Vector3Negate(loDir), {0, 0, 1}), chestRot);
-        Capsule(C(sh), C(el), 0.049f, 0.04f, skin, P_SKIN);
-        Ellipsoid(C(Vector3Lerp(sh, el, 0.55f)), {0.047f, 0.085f, 0.05f}, skin, P_SKIN, upRot);       // biceps / triceps
-        Ellipsoid(C(Vector3Add(sh, {side * 0.002f, -0.012f, 0})), {0.057f, 0.064f, 0.06f}, lk.shirt, P_FABRIC, upRot);   // deltoid
-        Capsule(C(Vector3Lerp(sh, el, 0.1f)), C(Vector3Lerp(sh, el, 0.48f)), 0.064f, 0.06f, lk.shirt, P_FABRIC);       // sleeve
-        Ellipsoid(C(Vector3Lerp(sh, el, 0.48f)), {0.06f, 0.012f, 0.06f}, shirtDark, P_FABRIC, upRot);   // sleeve hem
-        Ellipsoid(C(el), {0.042f, 0.04f, 0.042f}, skin, P_SKIN, loRot);
-        Capsule(C(el), C(wr), 0.041f, 0.029f, skin, P_SKIN);
-        Ellipsoid(C(Vector3Lerp(el, wr, 0.27f)), {0.046f, 0.08f, 0.04f}, skin, P_SKIN, loRot);       // forearm muscle
-        Vector3 Y = Vector3Transform(loDir, chestRot);
-        DrawHand(C(wr), Y, Vector3Transform({(float)side, 0, 0}, chestRot), fwdC, skin, curl);
-    }
-
-    // ---- neck and head ----
-    Capsule(C({0, 0.5f, -0.012f}), C({0, 0.7f, -0.004f}), 0.062f, 0.056f, skin, P_SKIN);
-    Ellipsoid(C({0, 0.6f, 0.02f}), {0.03f, 0.03f, 0.03f}, skin, P_SKIN, chestRot);   // throat
-    Matrix headRot = MatrixMultiply(MatrixMultiply(MatrixScale(1.06f, 1.06f, 1.06f), MatrixRotateX(-lean * 0.7f)), chestRot);   // keep looking ahead while leaning
-    Vector3 hc = {0, 0.69f, 0};
-    auto Hd = [&](float x, float y, float z) { return Vector3Add(C(hc), Vector3Transform(Vector3{x, y - hc.y - 0.018f, z}, headRot)); };
-    auto Rx = [&](float t) { return MatrixMultiply(MatrixRotateX(t), headRot); };
-
-    Ellipsoid(Hd(0, 0.8f, -0.012f), {0.078f, 0.094f, 0.098f}, skin, P_SKIN, headRot);          // cranium
-    Ellipsoid(Hd(0, 0.742f, 0.02f), {0.069f, 0.072f, 0.076f}, skin, P_SKIN, headRot);          // face
-    Ellipsoid(Hd(0, 0.714f, 0.018f), {0.061f, 0.046f, 0.068f}, skin, P_SKIN, Rx(0.32f));        // jaw
-    for (int side = -1; side <= 1; side += 2) {
-        float x = (float)side;
-        Ellipsoid(Hd(x * 0.078f, 0.778f, -0.006f), {0.011f, 0.029f, 0.019f}, skin, P_SKIN, headRot);     // ear
-        Ellipsoid(Hd(x * 0.083f, 0.778f, -0.006f), {0.006f, 0.019f, 0.012f}, shade, P_SKIN, headRot);    // ear bowl
-        // eye: ball, iris, pupil, upper and lower lids, brow
-        Vector3 e = {x * 0.031f, 0.784f, 0.072f};
-        Ellipsoid(Hd(e.x, e.y, e.z), {0.0125f, 0.0125f, 0.0125f}, white, P_EYE, headRot);
-        Ellipsoid(Hd(e.x, e.y, e.z + 0.0105f), {0.0062f, 0.0062f, 0.0026f}, iris, P_EYE, headRot);
-        Ellipsoid(Hd(e.x, e.y, e.z + 0.0128f), {0.0029f, 0.0029f, 0.0008f}, dark, P_EYE, headRot);
-        Ellipsoid(Hd(e.x, e.y + 0.0065f, e.z + 0.0015f), {0.0155f, 0.0085f, 0.0128f}, skin, P_SKIN, Rx(-0.25f));
-        Ellipsoid(Hd(e.x, e.y - 0.009f, e.z + 0.0005f), {0.0145f, 0.0055f, 0.0122f}, skin, P_SKIN, headRot);
-        Ellipsoid(Hd(e.x + x * 0.001f, 0.801f, 0.084f), {0.02f, 0.0042f, 0.0075f}, lk.hair, P_HAIR,
-                  MatrixMultiply(MatrixRotateZ(-x * 0.12f), headRot));                                           // eyebrow
-        Ellipsoid(Hd(x * 0.0095f, 0.748f, 0.09f), {0.007f, 0.006f, 0.007f}, skin, P_SKIN, headRot);      // nostril wing
-        Ellipsoid(Hd(x * 0.068f, 0.812f, -0.008f), {0.016f, 0.038f, 0.074f}, lk.hair, P_HAIR, headRot);  // hair over the ears
-    }
-    Ellipsoid(Hd(0, 0.798f, 0.068f), {0.052f, 0.013f, 0.018f}, skin, P_SKIN, headRot);           // brow ridge
-    Ellipsoid(Hd(0, 0.774f, 0.085f), {0.0082f, 0.025f, 0.011f}, skin, P_SKIN, Rx(-0.35f));       // nose bridge
-    Ellipsoid(Hd(0, 0.752f, 0.095f), {0.0102f, 0.0098f, 0.0105f}, skin, P_SKIN, headRot);       // nose tip
-    Ellipsoid(Hd(0, 0.736f, 0.088f), {0.008f, 0.006f, 0.008f}, skin, P_SKIN, headRot);          // under the nose
-    Ellipsoid(Hd(0, 0.7205f, 0.087f), {0.0195f, 0.0052f, 0.0085f}, lips, P_SKIN, headRot);      // upper lip
-    Ellipsoid(Hd(0, 0.7155f, 0.0885f), {0.0165f, 0.0012f, 0.0042f}, Mix(lips, dark, 0.55f), P_SKIN, headRot);
-    Ellipsoid(Hd(0, 0.7095f, 0.0855f), {0.0175f, 0.0062f, 0.0085f}, lips, P_SKIN, headRot);     // lower lip
-    Ellipsoid(Hd(0, 0.688f, 0.056f), {0.024f, 0.02f, 0.024f}, skin, P_SKIN, headRot);           // chin
-    // hair: cap, back, fringe
-    Ellipsoid(Hd(0, 0.828f, -0.014f), {0.083f, 0.076f, 0.103f}, lk.hair, P_HAIR, headRot);
-    Ellipsoid(Hd(0, 0.79f, -0.045f), {0.08f, 0.076f, 0.07f}, lk.hair, P_HAIR, headRot);
-    Ellipsoid(Hd(0.004f, 0.846f, 0.045f), {0.078f, 0.02f, 0.052f}, lk.hair, P_HAIR, Rx(0.5f));     // fringe
-    Ellipsoid(Hd(-0.025f, 0.87f, 0.012f), {0.058f, 0.024f, 0.08f}, lk.hair, P_HAIR, MatrixMultiply(MatrixRotateZ(0.2f), headRot));   // side part
+    Ellipsoid(Hd(0, 1.578f, 0.095f), {0.018f, 0.0045f, 0.0065f}, Mix(lk.skin, {150, 70, 70, 255}, 0.45f), P_SKIN, headRot);   // lips
 }
 
 struct RemoteView { int id; Pose pose; Look look; bool dead, finished; int checkpoint, deaths; float time; std::string name; };
@@ -1263,7 +1440,10 @@ static std::vector<RemoteView> remoteViews;
 
 static void DrawScene(bool withCharacter) {
     Box({0, -12, 100}, {800, 1, 800}, WHITE, 0, P_LAVA);
-    for (auto& r : rocks) Ellipsoid(r.p, r.r, {110, 98, 88, 255}, P_ROCK);
+    for (auto& r : scenery) {
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(r.scale.x, r.scale.y, r.scale.z), MatrixRotateY(r.yaw)), MatrixTranslate(r.pos.x, r.pos.y, r.pos.z));
+        DrawPart(rockModels[r.model], m, r.scale, r.color, P_CLIFF, 0);
+    }
 
     for (auto& p : plats) {
         if (p.pos.y < KILL_Y - 5) continue;
@@ -1327,7 +1507,6 @@ static void DrawEffects() {
         float k = p.life / p.maxLife, s = p.size * (0.4f + 0.6f * k);
         Ellipsoid(p.pos, {s, s, s}, p.color, p.glow ? P_GLOW : P_PLASTIC);
     }
-    for (auto& c : clouds) for (auto& b : c) Ellipsoid(b.p, b.r, WHITE, P_CLOUD);
 }
 
 static float RayFraction(Vector3 a, Vector3 b) {
@@ -1625,6 +1804,39 @@ static void MakeShadowMap(ShadowMap& s, int res) {
     rlDisableFramebuffer();
 }
 
+// Rock spires rising from the lava, floating boulders, and a rocky underside below each solid platform.
+static void BuildScenery() {
+    for (int i = 0; i < 4; i++) rockModels[i] = LoadModelFromMesh(MakeRock(11 + i * 101, i == 3));
+    SetRandomSeed(7);
+    const Color cliff = {100, 88, 78, 255}, dark = {72, 66, 62, 255};
+    for (int i = 0; i < 26; i++) {   // spires: far ones tall, near ones shorter
+        float side = i % 2 ? 1.0f : -1.0f;
+        bool near = i < 8;
+        float x = side * (near ? Rand(36, 60) : Rand(75, 260));
+        float z = Rand(-60, 300);
+        float h = near ? Rand(16, 32) : Rand(40, 120), w = near ? Rand(4, 8) : Rand(14, 34);
+        scenery.push_back({{x, -12 + h * 0.3f, z}, {w, h, w * Rand(0.7f, 1.0f)}, Rand(0, 6.28f), i % 3, i % 4 ? cliff : dark});
+        for (int k = 0; k < 3; k++) {   // boulders at its foot
+            float bw = w * Rand(0.35f, 0.7f);
+            scenery.push_back({{x + Rand(-1.4f, 1.4f) * w, -12 + bw * 0.2f, z + Rand(-1.4f, 1.4f) * w}, {bw, bw * Rand(0.5f, 0.9f), bw}, Rand(0, 6.28f), (i + k) % 3, dark});
+        }
+    }
+    for (int i = 0; i < 9; i++) {   // floating rocks in the distance
+        float side = i % 2 ? 1.0f : -1.0f;
+        float sz = Rand(3, 9);
+        scenery.push_back({{side * Rand(22, 70), Rand(12, 34), Rand(0, 220)}, {sz, sz * Rand(1.2f, 2.2f), sz * Rand(0.7f, 1.0f)}, Rand(0, 6.28f), 3, cliff});
+    }
+    for (auto& p : plats) {
+        bool solid = p.amp == 0 && (p.kind == NORMAL || p.kind == CHECKPOINT || p.kind == GOAL) &&
+                     (p.pat == P_CONCRETE || p.pat == P_MOSSY || p.pat == P_GOLD);
+        if (!solid) continue;
+        float top = p.base.y + p.size.y * 0.5f;
+        float d = Rand(2.2f, 3.2f) + 0.3f * fmaxf(p.size.x, p.size.z);
+        scenery.push_back({{p.base.x, top - 0.32f - 0.12f * d, p.base.z}, {p.size.x * 0.6f, d, p.size.z * 0.6f}, Rand(-0.08f, 0.08f), 3, cliff});
+    }
+    SetRandomSeed((unsigned)time(nullptr));
+}
+
 int main(int argc, char** argv) {
     std::string mode = argc > 1 ? argv[1] : "solo";
 #ifndef _WIN32
@@ -1693,6 +1905,8 @@ int main(int argc, char** argv) {
     locIsBox = GetShaderLocation(lit, "isBox");
     locTaperLit = GetShaderLocation(lit, "taper");
     locTaperDepth = GetShaderLocation(depthSh, "taper");
+    locShirt = GetShaderLocation(lit, "shirtCol"); locPants = GetShaderLocation(lit, "pantsCol");
+    locShoe = GetShaderLocation(lit, "shoeCol"); locHair = GetShaderLocation(lit, "hairCol");
     int locView = GetShaderLocation(lit, "viewPos"), locTime = GetShaderLocation(lit, "time");
     int locLightVP = GetShaderLocation(lit, "lightVP"), locShadow = GetShaderLocation(lit, "shadowMap");
     int locUseShadow = GetShaderLocation(lit, "useShadow"), locShadowTexel = GetShaderLocation(lit, "shadowTexel");
@@ -1719,6 +1933,7 @@ int main(int argc, char** argv) {
     cube = LoadModelFromMesh(GenMeshCube(1, 1, 1));
     sphere = LoadModelFromMesh(GenMeshSphere(1, 28, 36));
     tube = LoadModelFromMesh(MakeTube(24));
+    LoadBody();
     SetPassShader();
 
     UI ui;
@@ -1736,28 +1951,10 @@ int main(int argc, char** argv) {
     if (*fontPath) { ui.font = LoadFontEx(fontPath, 72, 0, 0); SetTextureFilter(ui.font.texture, TEXTURE_FILTER_BILINEAR); }
     Font& font = ui.font;
 
-    SetRandomSeed(7);
-    for (int i = 0; i < 34; i++) {
-        Vector3 c = {Rand(-220, 220), Rand(30, 60), Rand(-80, 320)};
-        if (fabsf(c.x) < 40 && c.z > -20 && c.z < 220) c.x += c.x < 0 ? -60 : 60;
-        float s = Rand(5, 11);
-        std::vector<Blob> cl;
-        for (int k = 0; k < 7; k++)
-            cl.push_back({Vector3Add(c, {Rand(-2.2f, 2.2f) * s * 0.6f, Rand(-0.2f, 0.5f) * s * 0.5f, Rand(-1, 1) * s * 0.5f}),
-                          {s * Rand(0.6f, 1.0f), s * Rand(0.4f, 0.65f), s * Rand(0.55f, 0.9f)}});
-        clouds.push_back(cl);
-    }
-    for (int i = 0; i < 14; i++) {   // distant mountains: a wide base, a shoulder and a peak
-        float side = i % 2 ? 1.0f : -1.0f;
-        Vector3 c = {side * Rand(120, 260), -12, Rand(-80, 320)};
-        float w = Rand(35, 70), h = Rand(40, 90);
-        rocks.push_back({c, {w, h * 0.45f, w * Rand(0.7f, 1.0f)}});
-        rocks.push_back({Vector3Add(c, {Rand(-0.2f, 0.2f) * w, h * 0.3f, Rand(-0.2f, 0.2f) * w}), {w * 0.6f, h * 0.55f, w * 0.55f}});
-        rocks.push_back({Vector3Add(c, {Rand(-0.25f, 0.25f) * w, h * 0.65f, Rand(-0.2f, 0.2f) * w}), {w * 0.28f, h * 0.45f, w * 0.3f}});
-    }
     SetRandomSeed((unsigned)time(nullptr));
 
     BuildLevel();
+    BuildScenery();
     FullReset();
     if (mode == "host") StartHost();
     else if (mode == "join") StartJoin(startJoin);
