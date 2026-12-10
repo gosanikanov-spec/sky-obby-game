@@ -1663,49 +1663,120 @@ static Matrix AboutJoint(Vector3 j, Matrix r) {
 
 static int locShirt, locPants, locShoe, locHair;
 
-// Bone transforms (rest pose to body space) and the body-to-world transform for a pose.
-static void PoseBones(const Pose& p, Matrix* bone, Matrix& world) {
-    Matrix rot = MatrixRotateY(p.facing);
-    if (p.tumbling) rot = MatrixMultiply(rot, MatrixRotate(p.tAxis, p.tAngle));
+// ---- animation ----
+// Each character keeps a little state between frames, so poses blend instead of snapping.
+struct AnimState {
+    unsigned frame = 0;
+    float air = 0, tumble = 0, crouch = 0, bank = 0, idle = 0, lastFacing = 0, lastVy = 0;
+    bool grounded = true, started = false;
+};
+static std::map<int, AnimState> anims;   // by player id; -1 is you, -2 the ghost
+static unsigned animFrame = 1;
 
-    float s = sinf(p.walk), c = cosf(p.walk), amt = p.amt;
-    float legL = 0, legR = 0, kneeL = 0.06f, kneeR = 0.06f, armL = 0.04f, armR = 0.04f, elbow = 0.18f, splay = 0.0f;
-    float bob = 0, twist = 0, lean = 0, sway = 0;
-    if (p.tumbling) {
-        float f = worldTime * 18;
-        legL = sinf(f) * 0.9f; legR = -sinf(f) * 0.9f; kneeL = kneeR = 0.6f;
-        armL = 2.2f + sinf(f * 1.3f); armR = 2.2f - sinf(f * 1.1f); splay = 0.4f;
-    } else if (!p.grounded) {
-        if (p.vy > 0) { legL = 0.75f; kneeL = 1.25f; legR = -0.15f; kneeR = 0.35f; armL = armR = 2.6f; elbow = 0.25f; splay = 0.1f; lean = -0.05f; }
-        else { legL = 0.3f; kneeL = 0.6f; legR = -0.1f; kneeR = 0.45f; armL = armR = 1.7f; elbow = 0.35f; splay = 0.4f; lean = 0.08f; }
-    } else {
-        legL = s * 0.6f * amt; legR = -s * 0.6f * amt;
-        kneeL = 0.06f + fmaxf(0.0f, -c) * 0.85f * amt;
-        kneeR = 0.06f + fmaxf(0.0f, c) * 0.85f * amt;
-        armL = 0.04f - s * 0.5f * amt; armR = 0.04f + s * 0.5f * amt;
-        elbow = 0.18f + 0.45f * amt;
-        bob = -fabsf(s) * 0.035f * amt + 0.012f * amt;   // lowest when the legs are apart
-        twist = s * 0.14f * amt;                         // shoulders turn against the hips
-        sway = c * 0.012f * amt;                         // weight shifts over the standing foot
-        lean = 0.07f * amt;
+// Joint angles for one moment; index 1 is the model's +x side (the leg that leads the cycle).
+struct Rig {
+    float leg[2], knee[2], foot[2], arm[2], elbow[2];
+    float splay, bob, twist, lean, sway, bank, headYaw, headPitch, breathe;
+};
+static Rig RigLerp(const Rig& a, const Rig& b, float t) {
+    Rig r;
+    const float* pa = (const float*)&a; const float* pb = (const float*)&b; float* pr = (float*)&r;
+    for (size_t i = 0; i < sizeof(Rig) / sizeof(float); i++) pr[i] = pa[i] + (pb[i] - pa[i]) * t;
+    return r;
+}
+
+static Rig AnimateRig(const Pose& p, AnimState* st) {
+    AnimState tmp;
+    if (!st) { tmp.air = p.grounded ? 0.0f : 1.0f; tmp.tumble = p.tumbling ? 1.0f : 0.0f; st = &tmp; }
+    else if (st->frame != animFrame) {   // advance once per frame (the body is drawn twice: shadows and screen)
+        float dt = fminf(GetFrameTime(), 0.1f);
+        if (!st->started) { st->started = true; st->lastFacing = p.facing; st->air = p.grounded ? 0.0f : 1.0f; }
+        st->frame = animFrame;
+        if (p.grounded && !st->grounded && st->lastVy < -6)   // landed: absorb it in the knees
+            st->crouch = fmaxf(st->crouch, Clamp(-st->lastVy / 45.0f, 0.12f, 0.55f));
+        st->air += ((p.grounded ? 0.0f : 1.0f) - st->air) * fminf(1.0f, dt * (p.grounded ? 20.0f : 10.0f));
+        st->tumble += ((p.tumbling ? 1.0f : 0.0f) - st->tumble) * fminf(1.0f, dt * 14.0f);
+        st->crouch *= expf(-dt * 5.0f);
+        float turn = dt > 0 ? atan2f(sinf(p.facing - st->lastFacing), cosf(p.facing - st->lastFacing)) / dt : 0;
+        st->bank += (Clamp(-turn * 0.05f * p.amt, -0.3f, 0.3f) - st->bank) * fminf(1.0f, dt * 8.0f);
+        st->idle = (p.grounded && p.amt < 0.05f) ? st->idle + dt : 0;
+        st->lastFacing = p.facing; st->lastVy = p.vy; st->grounded = p.grounded;
     }
-    float breathe = (p.grounded && amt < 0.1f) ? sinf(worldTime * 2.2f) * 0.006f : 0;
 
-    // bone transforms in body space (hips at the origin), then into the world
-    bone[0] = MatrixRotateY(-twist * 0.5f);
-    bone[1] = MatrixMultiply(AboutJoint(BodyLocal(J_WAIST), MatrixMultiply(MatrixRotateY(twist), MatrixRotateX(lean + breathe))), bone[0]);
-    bone[2] = MatrixMultiply(AboutJoint(BodyLocal(J_NECK), MatrixRotateX(-lean * 0.7f - breathe)), bone[1]);
+    float s = sinf(p.walk), c = cosf(p.walk), amt = p.amt, t = worldTime, still = 1 - amt;
+
+    // on the ground: a running cycle that fades into a relaxed idle
+    Rig g{};
+    float shift = sinf(t * 0.45f);   // slow weight shift from foot to foot while standing
     for (int k = 0; k < 2; k++) {
-        float side = k ? 1.0f : -1.0f;
-        // the model's +x side is the character's left, which the old code animated with the "L" values
-        float lg = k ? legL : legR, kn = k ? kneeL : kneeR, a = k ? armL : armR;
+        float sg = k ? 1.0f : -1.0f, ss = s * sg, cc = c * sg;
+        g.leg[k] = (ss > 0 ? ss * 0.72f : ss * 0.5f) * amt;               // a longer reach forward than back
+        g.knee[k] = 0.06f + (fmaxf(0.0f, cc) * 1.25f + 0.18f) * amt;      // the knee drives up as the leg swings through
+        g.foot[k] = fmaxf(0.0f, -ss) * 0.45f * amt;                        // toes push off behind
+        g.arm[k] = 0.05f + (ss > 0 ? -ss * 0.6f : -ss * 0.42f) * amt + sinf(t * 0.9f + k) * 0.02f * still;   // a shorter swing forward
+        g.elbow[k] = 0.15f + 1.05f * amt;                                  // arms bend toward 90 degrees when running
+        if ((shift > 0) == (k == 0)) g.knee[k] += fabsf(shift) * 0.12f * still;   // the resting leg relaxes
+    }
+    g.bob = (fabsf(s) - 0.4f) * 0.05f * amt;      // lowest at mid-stance, highest in flight
+    g.twist = s * 0.16f * amt;                    // shoulders turn against the hips
+    g.sway = c * 0.014f * amt + shift * 0.012f * still;
+    g.lean = 0.13f * amt;
+    g.breathe = sinf(t * 1.9f) * 0.007f * still;
+    float look = (st->idle > 1.5f ? fminf(1.0f, (st->idle - 1.5f) / 2.0f) : 0.0f) * still;   // glance around when idle
+    g.headYaw = sinf(t * 0.31f) * 0.45f * look;
+    g.headPitch = sinf(t * 0.23f) * 0.08f * look;
+
+    // in the air: tucked going up, reaching down and balancing coming down
+    Rig rise{}, apex{}, fall{};
+    rise.leg[1] = 0.95f; rise.knee[1] = 1.45f; rise.leg[0] = -0.25f; rise.knee[0] = 0.55f;
+    apex.leg[1] = 0.6f;  apex.knee[1] = 1.1f;  apex.leg[0] = 0.05f;  apex.knee[0] = 0.75f;
+    fall.leg[1] = 0.3f;  fall.knee[1] = 0.4f;  fall.leg[0] = -0.08f; fall.knee[0] = 0.28f;
+    for (int k = 0; k < 2; k++) {
+        rise.arm[k] = 1.8f; rise.elbow[k] = 0.5f;
+        apex.arm[k] = 1.3f; apex.elbow[k] = 0.6f;
+        fall.arm[k] = 0.7f; fall.elbow[k] = 0.4f;
+        rise.foot[k] = apex.foot[k] = fall.foot[k] = 0.2f;
+    }
+    rise.splay = 0.15f; rise.lean = -0.06f;
+    apex.splay = 0.55f; apex.lean = 0.02f;
+    fall.splay = 0.85f; fall.lean = 0.06f;   // arms out to the sides for balance
+    float a = Clamp(p.vy / 16.0f, -1.0f, 1.0f);
+    Rig air = a > 0 ? RigLerp(apex, rise, a) : RigLerp(apex, fall, -a);
+
+    // tumbling: flailing
+    Rig tum{};
+    float f = t * 18;
+    tum.leg[1] = sinf(f) * 0.9f; tum.leg[0] = -sinf(f) * 0.9f; tum.knee[0] = tum.knee[1] = 0.6f;
+    tum.arm[1] = 2.2f + sinf(f * 1.3f); tum.arm[0] = 2.2f - sinf(f * 1.1f); tum.elbow[0] = tum.elbow[1] = 0.3f; tum.splay = 0.4f;
+
+    Rig r = RigLerp(RigLerp(g, air, st->air), tum, st->tumble);
+    if (st->crouch > 0.001f) {   // landing: knees and hips fold, feet stay planted
+        float cr = st->crouch;
+        for (int k = 0; k < 2; k++) { r.knee[k] += cr * 1.6f; r.leg[k] += cr * 0.8f; r.arm[k] += cr * 0.5f; r.elbow[k] += cr * 0.35f; }
+        r.bob -= 0.85f * (1.0f - cosf(0.8f * cr)) + cr * 0.02f;
+        r.lean += cr * 0.35f;
+    }
+    r.bank = st->bank;
+    return r;
+}
+
+// Bone transforms (rest pose to body space) and the body-to-world transform.
+static void PoseBones(const Pose& p, const Rig& r, Matrix* bone, Matrix& world) {
+    Matrix rot = MatrixMultiply(MatrixRotateZ(r.bank), MatrixRotateY(p.facing));   // bank into turns
+    if (p.tumbling) rot = MatrixMultiply(rot, MatrixRotate(p.tAxis, p.tAngle));
+    bone[0] = MatrixRotateY(-r.twist * 0.5f);
+    bone[1] = MatrixMultiply(AboutJoint(BodyLocal(J_WAIST), MatrixMultiply(MatrixRotateY(r.twist), MatrixRotateX(r.lean + r.breathe))), bone[0]);
+    bone[2] = MatrixMultiply(AboutJoint(BodyLocal(J_NECK), MatrixMultiply(MatrixRotateX(-r.lean * 0.7f - r.breathe + r.headPitch),
+                                                                         MatrixRotateY(r.headYaw - r.twist * 0.5f))), bone[1]);
+    for (int k = 0; k < 2; k++) {
+        float side = k ? 1.0f : -1.0f, lg = r.leg[k], kn = r.knee[k];
         bone[3 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_HIP, side)), MatrixRotateX(-lg)), bone[0]);
         bone[5 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_KNEE, side)), MatrixRotateX(kn)), bone[3 + k]);
-        bone[7 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_ANKLE, side)), MatrixRotateX((lg - kn) * 0.5f - kn * 0.3f)), bone[5 + k]);
-        bone[9 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_SHOULDER, side)), MatrixMultiply(MatrixRotateZ(side * splay), MatrixRotateX(-a))), bone[1]);
-        bone[11 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_ELBOW, side)), MatrixRotateX(-elbow)), bone[9 + k]);
+        bone[7 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_ANKLE, side)), MatrixRotateX((lg - kn) * 0.8f + r.foot[k])), bone[5 + k]);
+        bone[9 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_SHOULDER, side)), MatrixMultiply(MatrixRotateZ(side * r.splay), MatrixRotateX(-r.arm[k]))), bone[1]);
+        bone[11 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_ELBOW, side)), MatrixRotateX(-r.elbow[k])), bone[9 + k]);
     }
-    Vector3 root = Vector3Add(p.pos, Vector3Transform({sway, bob, 0}, rot));
+    Vector3 root = Vector3Add(p.pos, Vector3Transform({r.sway, r.bob, 0}, MatrixRotateY(p.facing)));
     world = MatrixMultiply(rot, MatrixTranslate(root.x, root.y, root.z));
 }
 
@@ -1719,7 +1790,7 @@ static bool SpawnBodyPieces(Vector3 pos, float facing, Vector3 vel, const Look& 
     if (!body.ready) return false;
     Pose p = {pos, facing, 0, 0, 0, true, false, {1, 0, 0}, 0};
     Matrix bone[13], world;
-    PoseBones(p, bone, world);
+    PoseBones(p, AnimateRig(p, nullptr), bone, world);
     for (int k = 0; k < 13; k++) {
         if (!body.parts[k].meshCount) continue;
         Piece q = {};
@@ -1753,9 +1824,9 @@ static void DrawBodyPiece(const Piece& q) {
 
 static void SkinBody(const Matrix* bone);
 static void DrawFace(const Matrix* bone, Matrix world, const Look& lk);
-static void DrawCharacter(const Pose& p, const Look& lk) {
+static void DrawCharacter(const Pose& p, const Look& lk, int animId) {
     Matrix bone[13], world;
-    PoseBones(p, bone, world);
+    PoseBones(p, AnimateRig(p, &anims[animId]), bone, world);
     if (body.ready) {
         SkinBody(bone);
         body.model.materials[0].shader = depthPass ? depthSh : lit;
@@ -1789,7 +1860,7 @@ static void SkinBody(const Matrix* bone) {
 static void DrawGhost(const Pose& p) {
     if (!body.ready) return;
     Matrix bone[13], world;
-    PoseBones(p, bone, world);
+    PoseBones(p, AnimateRig(p, &anims[-2]), bone, world);
     SkinBody(bone);
     body.model.materials[0].shader = lit;
     DrawPart(body.model, world, {1, 1, 1}, {90, 200, 255, 255}, P_GHOST, 0);
@@ -1918,9 +1989,9 @@ static void DrawScene(bool withCharacter) {
     for (auto& c : crates) Box(c.pos, Vector3Scale(c.half, 2), {150, 100, 58, 255}, 0, P_WOOD);
 
     if (withCharacter && pl.dead <= 0) {
-        DrawCharacter(MyPose(), MyLook());
+        DrawCharacter(MyPose(), MyLook(), -1);
     }
-    for (auto& r : remoteViews) if (!r.dead) DrawCharacter(r.pose, r.look);
+    for (auto& r : remoteViews) if (!r.dead) DrawCharacter(r.pose, r.look, r.id);
 
     for (auto& q : pieces) {
         if (q.bone >= 0) DrawBodyPiece(q);
@@ -2448,6 +2519,7 @@ int main(int argc, char** argv) {
 
     while (!WindowShouldClose() && !quit) {
         float frame = fminf(GetFrameTime(), 0.1f);
+        animFrame++;
         int sw = GetScreenWidth(), shh = GetScreenHeight();
         int rw = std::max(1, (int)(sw * cfg.renderScale)), rh = std::max(1, (int)(shh * cfg.renderScale));
         if (sw != curW || shh != curH || cfg.renderScale != curScale) {
