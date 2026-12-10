@@ -1105,6 +1105,10 @@ uniform int film;
 uniform float bloomAmt;
 uniform mat4 invVP;
 uniform vec3 camPos;
+uniform sampler2D shadowTex;
+uniform mat4 lightVP;
+uniform vec3 sunDir;
+uniform int volOn;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 float vnoise(vec2 p) {
@@ -1140,6 +1144,24 @@ void main() {
             decay *= 0.965;
         }
         c += vec3(1.0, 0.8, 0.55) * illum / 40.0 * 0.45 * sunVis;
+    }
+    if (volOn == 1) {   // light shafts: sunlight scattered by the haze, blocked wherever the shadow map says so
+        vec3 toP = wp.xyz - camPos;
+        float L = d >= 0.99999 ? 70.0 : min(length(toP), 70.0);
+        vec3 dir = normalize(toP);
+        float stepL = L / 24.0, jit = hash(uv * res + fract(time * 7.0)), acc = 0.0;
+        for (int i = 0; i < 24; i++) {
+            vec3 p = camPos + dir * ((float(i) + jit) * stepL);
+            vec4 q = lightVP * vec4(p, 1.0);
+            q.xyz = q.xyz / q.w * 0.5 + 0.5;
+            float lit = 1.0;
+            if (q.x > 0.0 && q.x < 1.0 && q.y > 0.0 && q.y < 1.0 && q.z < 1.0) lit = q.z - 0.002 > texture(shadowTex, q.xy).r ? 0.0 : 1.0;
+            acc += lit * (0.35 + 0.65 * exp(-max(p.y + 4.0, 0.0) * 0.06));
+        }
+        acc *= stepL;
+        float g = 0.55, ct = dot(dir, -sunDir);
+        float phase = (1.0 - g * g) / (12.566 * pow(1.0 + g * g - 2.0 * g * ct, 1.5));
+        c += vec3(1.0, 0.82, 0.6) * acc * phase * 0.012;
     }
     c += texture(bloomTex, uv).rgb * bloomAmt;
     c = aces(c * 0.8);
@@ -2271,6 +2293,8 @@ int main(int argc, char** argv) {
     int lAoOn = GetShaderLocation(comp, "aoOn"), lFilm = GetShaderLocation(comp, "film"), lBloomAmt = GetShaderLocation(comp, "bloomAmt");
     int lRcp = GetShaderLocation(fxaa, "rcp");
     int lInvVP = GetShaderLocation(comp, "invVP"), lCamPos = GetShaderLocation(comp, "camPos");
+    int lShadowTex = GetShaderLocation(comp, "shadowTex"), lLightVPc = GetShaderLocation(comp, "lightVP");
+    int lSunDir = GetShaderLocation(comp, "sunDir"), lVolOn = GetShaderLocation(comp, "volOn");
 
     ShadowMap shadow;
     int shadowSetting = -1;
@@ -2695,6 +2719,11 @@ int main(int argc, char** argv) {
             Matrix proj = MatrixPerspective(cam.fovy * DEG2RAD, (double)rw / rh, 0.1, 1500.0);
             SetShaderValueMatrix(comp, lInvVP, MatrixInvert(MatrixMultiply(view, proj)));
             SetShaderValue(comp, lCamPos, &cam.position, SHADER_UNIFORM_VEC3);
+            int volOn = (cfg.rays && cfg.quality >= 1 && shadow.rt.id) ? 1 : 0;
+            SetShaderValue(comp, lVolOn, &volOn, SHADER_UNIFORM_INT);
+            SetShaderValue(comp, lSunDir, &lightDir, SHADER_UNIFORM_VEC3);
+            SetShaderValueMatrix(comp, lLightVPc, lightVP);
+            if (shadow.rt.id) SetShaderValueTexture(comp, lShadowTex, shadow.rt.depth);
         }
         Blit(scene.rt.texture, ldr);
         EndShaderMode();
