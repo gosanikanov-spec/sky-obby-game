@@ -8,9 +8,14 @@ push crates, ride conveyor belts and race your friends to the golden finish.
 
 ## Features
 
-- 8 stages with checkpoints: stepping stones, moving platforms, kill bricks, a spinning
-  sweeper, a wrecking-ball bridge, a bounce pad with falling tiles, a crate wall and a
-  backwards conveyor belt
+- A lobby where you start, with a portal to each of three levels:
+  - **Easy**: wide platforms, small gaps and slow obstacles (5 stages)
+  - **Medium**: stepping stones, moving platforms, kill bricks, a spinning sweeper, a
+    wrecking-ball bridge, a bounce pad with falling tiles, a crate wall and a backwards
+    conveyor belt (8 stages)
+  - **Hard**: tiny stones and long jumps, fast movers, a spinner between narrow beams,
+    falling tiles, a pendulum gauntlet, a fast conveyor and tiny stones to the finish
+    (7 stages)
 - Snappy obby-style movement, flings, and a character that falls apart when you die
 - A realistic human player model, bent at its joints every frame to walk, run, jump and
   tumble, with procedural skin, T-shirt, jeans, sneakers, hair and a face; it breaks
@@ -43,6 +48,7 @@ push crates, ride conveyor belts and race your friends to the golden finish.
 | Scroll | Zoom |
 | R | Reset to checkpoint |
 | G | Show or hide the best-run ghost |
+| L | Back to the lobby |
 | Esc | Menu: settings, online, Discord, admin |
 
 ## Playing together

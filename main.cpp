@@ -70,7 +70,7 @@ static const float SHADOW_HALF = 36.0f;
 enum Kind { NORMAL, BOUNCE, FALLING, CONVEYOR, CHECKPOINT, GOAL, WALL, KILL };
 enum Pattern {
     P_CONCRETE = 0, P_LAVA = 1, P_NEON = 2, P_SKY = 3, P_CLOUD = 4, P_PLASTIC = 5, P_SKIN = 6, P_FABRIC = 7,
-    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22, P_VOLCANO = 23, P_SMOKE = 24
+    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22, P_VOLCANO = 23, P_SMOKE = 24, P_PORTAL = 25
 };
 
 struct Platform {
@@ -82,6 +82,7 @@ struct Platform {
     float amp = 0, speed = 0, phase = 0;
     Vector3 belt{};
     int cp = -1;
+    int level = -1;   // -1 the lobby, else the level it belongs to
     Vector3 pos{}, vel{};
     int fallState = 0;
     float fallTimer = 0;
@@ -108,6 +109,7 @@ struct Pose {
 };
 
 struct Player {
+    int level = -1;   // -1 in the lobby
     Vector3 pos{}, vel{}, half{0.35f, 0.9f, 0.35f};
     bool grounded = false;
     Vector3 groundVel{};
@@ -168,8 +170,17 @@ static void MoveAxis(Vector3& pos, Vector3 half, int axis, float d, int skipSrc,
     }
 }
 
+// The lobby and three levels share one world, side by side.
+struct Level { const char* name; int startPlat; int stages; Color color; Vector3 portal; };
+static Level levels[3] = {{"Easy", 0, 5, {80, 230, 120, 255}, {8, 0, -42}},     // +x is on your left as you face the courses
+                          {"Medium", 0, 8, {255, 190, 60, 255}, {0, 0, -42}},
+                          {"Hard", 0, 7, {255, 80, 60, 255}, {-8, 0, -42}}};
+static int lobbyPlat = 0, buildLevel = -1;
+static const Vector3 PORTAL_HALF = {1.4f, 1.9f, 0.45f};
+
 static int Add(float x, float top, float z, float sx, float sy, float sz, Kind k, Color c, int pat = -1) {
     Platform p;
+    p.level = buildLevel;
     p.base = {x, top - sy * 0.5f, z};
     p.size = {sx, sy, sz};
     p.kind = k;
@@ -206,7 +217,7 @@ static void Burst(Vector3 at, int n, Color c, float speed, float up, float size,
 static void Toast(const char* t) { toastText = t; toastTimer = 1.8f; }
 
 // ---------- level ----------
-static void BuildLevel() {
+static void BuildMedium() {
     const Color moss = {88, 140, 52, 255}, stone = {160, 158, 152, 255}, blue = {70, 120, 190, 255};
     const Color pink = {255, 70, 200, 255}, orange = {214, 140, 70, 255}, belt = {40, 40, 44, 255};
     const Color wall = {176, 172, 164, 255}, wood = {150, 104, 64, 255}, gold = {255, 200, 80, 255};
@@ -257,6 +268,105 @@ static void BuildLevel() {
     Add(0, 8.5f, 184, 3, 0.5f, 0.5f, KILL, red);
 
     Add(0, 8, 194, 8, 1, 6, GOAL, gold);
+}
+
+static const Color C_MOSS = {88, 140, 52, 255}, C_STONE = {160, 158, 152, 255}, C_BLUE = {70, 120, 190, 255}, C_PINK = {255, 70, 200, 255};
+static const Color C_ORANGE = {214, 140, 70, 255}, C_BELT = {40, 40, 44, 255}, C_WOOD = {150, 104, 64, 255}, C_GOLD = {255, 200, 80, 255};
+static const Color C_RED = {255, 30, 24, 255};
+
+// Easy: wide platforms, small gaps, slow movers, kill bricks you can walk around.
+static void BuildEasy() {
+    const float X = 80;
+    plats[levels[0].startPlat = Add(X, 0, 0, 10, 1, 10, CHECKPOINT, C_MOSS)].cp = 0;
+    Add(X, 0, 8, 4, 1, 4, NORMAL, C_STONE);
+    Add(X + 1.5f, 0.4f, 13.5f, 4, 1, 4, NORMAL, C_STONE);
+    Add(X - 1.5f, 0.8f, 19, 4, 1, 4, NORMAL, C_STONE);
+    Add(X, 1.2f, 24.5f, 4, 1, 4, NORMAL, C_STONE);
+
+    plats[Add(X, 1.2f, 32, 8, 1, 8, CHECKPOINT, C_MOSS)].cp = 1;
+    Mover(Add(X, 1.2f, 39, 4, 0.6f, 4, NORMAL, C_BLUE, P_METAL), 1.5f, 0.6f, 0.0f);
+    Mover(Add(X, 1.2f, 44.5f, 4, 0.6f, 4, NORMAL, C_BLUE, P_METAL), 1.5f, 0.7f, 2.0f);
+
+    plats[Add(X, 1.2f, 52, 8, 1, 8, CHECKPOINT, C_MOSS)].cp = 2;
+    Add(X, 1.2f, 63, 5, 1, 14, NORMAL, C_STONE);
+    Add(X - 1.25f, 1.5f, 60, 2.5f, 0.3f, 0.5f, KILL, C_RED);
+    Add(X + 1.25f, 1.5f, 65, 2.5f, 0.3f, 0.5f, KILL, C_RED);
+
+    plats[Add(X, 1.2f, 75, 8, 1, 8, CHECKPOINT, C_MOSS)].cp = 3;
+    Add(X, 0.4f, 81.5f, 3, 0.4f, 3, BOUNCE, C_PINK);
+    Add(X, 8, 88.5f, 6, 1, 6, NORMAL, C_STONE);
+
+    plats[Add(X, 8, 97, 8, 1, 8, CHECKPOINT, C_MOSS)].cp = 4;
+    Add(X, 8, 105, 3, 1, 3, NORMAL, C_STONE);
+    Add(X + 1.2f, 8, 109.5f, 3, 1, 3, NORMAL, C_STONE);
+    Add(X, 8, 114, 3, 1, 3, NORMAL, C_STONE);
+    Add(X, 8, 120, 8, 1, 6, GOAL, C_GOLD);
+}
+
+// Hard: small stones and long jumps, fast movers, a spinner between narrow beams, falling tiles,
+// a pendulum gauntlet, a fast backwards conveyor and tiny stones to the finish.
+static void BuildHard() {
+    const float X = -80;
+    plats[levels[2].startPlat = Add(X, 0, 0, 8, 1, 8, CHECKPOINT, C_MOSS)].cp = 0;
+    float sx[5] = {0, 2, -1, 1.5f, 0};
+    for (int i = 0; i < 5; i++) Add(X + sx[i], 0.4f + i * 0.5f, 7 + i * 4.2f, 1.4f, 1, 1.4f, NORMAL, C_STONE);
+
+    plats[Add(X, 2.4f, 30, 5, 1, 5, CHECKPOINT, C_MOSS)].cp = 1;
+    Mover(Add(X, 2.4f, 35.5f, 2, 0.6f, 2, NORMAL, C_BLUE, P_METAL), 3.5f, 2.0f, 0.0f);
+    Mover(Add(X, 2.4f, 39.5f, 2, 0.6f, 2, NORMAL, C_BLUE, P_METAL), 3.5f, 2.4f, 1.5f);
+    Mover(Add(X, 2.4f, 43.5f, 2, 0.6f, 2, NORMAL, C_BLUE, P_METAL), 3.5f, 2.8f, 3.0f);
+
+    plats[Add(X, 2.4f, 49, 5, 1, 4, CHECKPOINT, C_MOSS)].cp = 2;
+    Add(X, 2.4f, 54.5f, 1.2f, 1, 5, NORMAL, C_STONE);
+    Add(X, 2.7f, 54.5f, 1.2f, 0.3f, 0.4f, KILL, C_RED);
+    Add(X, 2.4f, 60.5f, 6, 1, 6, NORMAL, C_STONE);
+    Add(X, 4.9f, 60.5f, 1, 2.5f, 1, WALL, {120, 122, 128, 255}, P_METAL);
+    spinners.push_back({{X, 2.8f, 60.5f}, 5.6f, 0.4f, 0.4f, 3.0f, 0});
+    Add(X, 2.4f, 67, 1.2f, 1, 6, NORMAL, C_STONE);
+    Add(X, 2.7f, 67, 1.2f, 0.3f, 0.4f, KILL, C_RED);
+
+    plats[Add(X, 2.4f, 74, 5, 1, 5, CHECKPOINT, C_MOSS)].cp = 3;
+    float fx[6] = {0, 1, -1, 0.8f, -0.8f, 0};
+    for (int i = 0; i < 6; i++) Add(X + fx[i], 2.4f, 79.5f + i * 3, 1.6f, 0.5f, 1.6f, FALLING, C_ORANGE);
+
+    plats[Add(X, 2.4f, 100, 5, 1, 5, CHECKPOINT, C_MOSS)].cp = 4;
+    Add(X, 2.4f, 114, 1.8f, 1, 22, NORMAL, C_WOOD, P_WOOD);
+    for (int i = 0; i < 4; i++) pends.push_back({{X, 9.6f, 106.5f + i * 5.5f}, 5.8f, 0.85f, 1.1f, 2.6f, i * 1.6f, 0, 0});
+
+    plats[Add(X, 2.4f, 130, 5, 1, 5, CHECKPOINT, C_MOSS)].cp = 5;
+    Add(X, 1.4f, 135.5f, 2.5f, 0.4f, 2.5f, BOUNCE, C_PINK);
+    Add(X, 9, 142, 3, 1, 3, NORMAL, C_STONE);
+    plats[Add(X, 9, 152, 2.4f, 0.6f, 14, CONVEYOR, C_BELT)].belt = {0, 0, -4.0f};
+    Add(X, 9.4f, 149, 2.4f, 0.4f, 0.5f, KILL, C_RED);
+    Add(X, 9.4f, 155, 2.4f, 0.4f, 0.5f, KILL, C_RED);
+
+    plats[Add(X, 9, 164, 5, 1, 5, CHECKPOINT, C_MOSS)].cp = 6;
+    Add(X, 9.5f, 168.5f, 1, 1, 1, NORMAL, C_STONE);
+    Add(X + 1.5f, 10, 172.5f, 1, 1, 1, NORMAL, C_STONE);
+    Add(X - 1, 10.5f, 176.5f, 1, 1, 1, NORMAL, C_STONE);
+    Add(X + 0.5f, 11, 180.5f, 1, 1, 1, NORMAL, C_STONE);
+    Add(X, 11, 186, 6, 1, 5, GOAL, C_GOLD);
+}
+
+// The lobby: a grassy plaza with a portal to each level.
+static void BuildLobby() {
+    lobbyPlat = Add(0, 0, -52, 26, 1.2f, 22, NORMAL, C_MOSS, P_MOSSY);
+    for (auto& l : levels) {   // portal frames: two pillars and a lintel
+        Vector3 c = l.portal;
+        Add(c.x - 1.85f, 5.0f, c.z, 0.7f, 5.0f, 0.7f, WALL, {150, 146, 138, 255});
+        Add(c.x + 1.85f, 5.0f, c.z, 0.7f, 5.0f, 0.7f, WALL, {150, 146, 138, 255});
+        Add(c.x, 5.6f, c.z, 4.4f, 0.6f, 0.8f, WALL, {150, 146, 138, 255});
+    }
+}
+
+static void BuildLevel() {
+    buildLevel = -1; BuildLobby();
+    buildLevel = 0; BuildEasy();
+    buildLevel = 1; BuildMedium();
+    buildLevel = 2; BuildHard();
+    buildLevel = -1;
+    levels[1].startPlat = 0;
+    for (int i = 0; i < (int)plats.size(); i++) if (plats[i].level == 1 && plats[i].kind == CHECKPOINT && plats[i].cp == 0) levels[1].startPlat = i;
 }
 
 static bool SpawnBodyPieces(Vector3 pos, float facing, Vector3 vel, const Look& lk);
@@ -311,8 +421,11 @@ static const float GHOST_DT = 0.05f;
 static char splitText[32] = "";
 static float splitTimer = 0;
 static bool splitAhead = false;
-static std::vector<GhostFrame> ghostRec, ghostBest;
-static float ghostBestTime = 0;
+static std::vector<GhostFrame> ghostRec, ghostBests[3], ghostNone;
+static float ghostTimes[3] = {0, 0, 0}, ghostTimeNone = 0;
+// the best run of the level being played (empty in the lobby)
+static std::vector<GhostFrame>& GhostBest() { return pl.level >= 0 ? ghostBests[pl.level] : ghostNone; }
+static float& GhostBestTime() { return pl.level >= 0 ? ghostTimes[pl.level] : (ghostTimeNone = 0); }
 static bool showGhost = true, newBest = false;
 
 static void FullReset() {
@@ -322,11 +435,23 @@ static void FullReset() {
     for (auto& c : crates) { c.pos = c.spawn; c.vel = {0, 0, 0}; c.grounded = false; }
     pieces.clear();
     pl.checkpoint = 0;
-    pl.spawn = SpawnOn(plats[0]);
+    pl.spawn = pl.level >= 0 ? SpawnOn(plats[levels[pl.level].startPlat]) : Vector3{0, 0.6f + pl.half.y + 0.01f, -58};
+    pl.facing = 0;
     pl.deaths = 0;
     pl.time = 0;
     pl.finished = false;
     Respawn();
+}
+
+static void StartLevel(int i) {
+    pl.level = i;
+    FullReset();
+    Toast(levels[i].name);
+}
+
+static void GoToLobby() {
+    pl.level = -1;
+    FullReset();
 }
 
 // ---------- simulation ----------
@@ -542,12 +667,12 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
 
     if (pl.grounded && pl.groundSrc == 0) {
         Platform& g = plats[pl.groundIdx];
-        if (g.kind == CHECKPOINT && g.cp > pl.checkpoint) {
+        if (g.kind == CHECKPOINT && g.level == pl.level && g.cp > pl.checkpoint) {
             pl.checkpoint = g.cp;
             pl.spawn = SpawnOn(g);
             Toast("Checkpoint!");
-            for (size_t i = 0; i < ghostBest.size(); i++)   // split: ahead of or behind the best run here
-                if (ghostBest[i].checkpoint >= g.cp) {
+            for (size_t i = 0; i < GhostBest().size(); i++)   // split: ahead of or behind the best run here
+                if (GhostBest()[i].checkpoint >= g.cp) {
                     float diff = pl.time - i * GHOST_DT;
                     snprintf(splitText, sizeof splitText, "%c%.2f", diff < 0 ? '-' : '+', fabsf(diff));
                     splitAhead = diff < 0;
@@ -557,7 +682,7 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
             sfx::Play(sfx::CHECKPOINT, 0.7f);
             Burst(SpawnOn(g), 40, {90, 255, 140, 255}, 5, 10, 0.045f, 1.0f, 18, true);
         }
-        if (g.kind == GOAL && !pl.finished) {
+        if (g.kind == GOAL && g.level == pl.level && pl.level >= 0 && !pl.finished) {
             pl.finished = true;
             sfx::Play(sfx::GOAL, 0.8f);
             Color cs[] = {{255, 210, 60, 255}, {255, 90, 120, 255}, {90, 200, 255, 255}, {140, 255, 120, 255}};
@@ -957,6 +1082,14 @@ void main() {
         albedo = base * 0.9;
         rough = 1.0;
         emit = vec3(1.2, 0.3, 0.06) * exp(-max(fragPos.y - 150.0, 0.0) / 40.0) * 0.5;
+    } else if (pattern == 25) {   // portal: light swirling into the middle
+        vec2 q = lp.xy / vec2(objSize.x, objSize.y) * 2.0;
+        float r = length(q), a = atan(q.y, q.x);
+        float swirl = sin(a * 3.0 + r * 9.0 - time * 3.0) * 0.5 + 0.5;
+        float n = fbm(vec3(q * 3.0, time * 0.5));
+        float edge = smoothstep(0.75, 1.0, max(abs(q.x), abs(q.y)));
+        albedo = base * 0.05; rough = 0.3;
+        emit = base * (0.35 + 1.6 * swirl * n + 1.6 * smoothstep(0.5, 0.0, r) + 2.0 * edge);
     } else if (pattern == 2) {
         emit = base * 5.0 * (0.85 + 0.15 * sin(time * 5.0)); albedo = base * 0.2; rough = 0.3;
     } else if (pattern == 16) {
@@ -1885,7 +2018,7 @@ static void DrawFace(const Matrix* bone, Matrix world, const Look& lk) {
     Ellipsoid(Hd(0, 1.578f, 0.095f), {0.018f, 0.0045f, 0.0065f}, Mix(lk.skin, {150, 70, 70, 255}, 0.45f), P_SKIN, headRot);   // lips
 }
 
-struct RemoteView { int id; Pose pose; Look look; bool dead, finished; int checkpoint, deaths; float time; std::string name; };
+struct RemoteView { int id; Pose pose; Look look; bool dead, finished; int checkpoint, deaths; float time; std::string name; int level = -1; };
 static std::vector<RemoteView> remoteViews;
 
 // The volcano's smoke: soft puffs that rise from the crater, swell, drift with the wind and fade.
@@ -1940,7 +2073,7 @@ static void DrawScene(bool withCharacter) {
             }
         }
         if (p.kind == CHECKPOINT) {   // a dark stone tile with a glowing inlay, lit once reached
-            bool on = p.cp <= pl.checkpoint;
+            bool on = p.level == pl.level && p.cp <= pl.checkpoint;
             Color glow = on ? Color{60, 255, 130, 255} : Color{70, 90, 120, 255};
             Box({p.pos.x, top + 0.02f, p.pos.z}, {2.6f, 0.04f, 2.6f}, {62, 60, 58, 255}, 0, P_CONCRETE);
             float pulse = on ? 0.75f + 0.25f * sinf(worldTime * 3) : 0.35f;
@@ -1963,6 +2096,9 @@ static void DrawScene(bool withCharacter) {
         }
     }
 
+    if (!depthPass)   // the portals' swirling surfaces
+        for (auto& l : levels)
+            Box(Vector3Add(l.portal, {0, 0.6f + PORTAL_HALF.y, 0}), {3.0f, 3.8f, 0.08f}, l.color, 0, P_PORTAL);
     if (!depthPass) {
         rlDisableBackfaceCulling();
         for (auto& g : grassPatches) if (cfg.quality >= g.level) DrawPart(g.model, MatrixTranslate(g.pos.x, g.pos.y, g.pos.z), {1, 1, 1}, g.color, P_GRASS, 0);
@@ -1973,13 +2109,21 @@ static void DrawScene(bool withCharacter) {
         Box(Vector3Add(s.c, {0, 0.05f, 0}), {1.3f, s.height + 0.1f, 1.3f}, {200, 200, 205, 255}, -s.angle, P_METAL);
     }
 
+    // a wooden gantry over each row of pendulums: an A-frame at each end and a beam between
     Color frameC = {96, 70, 48, 255};
-    for (float z : {92.6f, 109.4f}) {
-        Box({-1.6f, -1.25f, z}, {0.35f, 20.5f, 0.35f}, frameC, 0, P_WOOD);
-        Box({1.6f, -1.25f, z}, {0.35f, 20.5f, 0.35f}, frameC, 0, P_WOOD);
-        Box({0, 8.95f, z}, {3.55f, 0.35f, 0.35f}, frameC, 0, P_WOOD);
+    for (size_t i = 0; i < pends.size();) {
+        size_t j = i;
+        while (j + 1 < pends.size() && pends[j + 1].pivot.x == pends[i].pivot.x && pends[j + 1].pivot.y == pends[i].pivot.y) j++;
+        float x = pends[i].pivot.x, top = pends[i].pivot.y + 0.15f, z0 = pends[i].pivot.z - 3.4f, z1 = pends[j].pivot.z + 3.4f;
+        float h = top + 11.5f;
+        for (float z : {z0, z1}) {
+            Box({x - 1.6f, top - h / 2, z}, {0.35f, h, 0.35f}, frameC, 0, P_WOOD);
+            Box({x + 1.6f, top - h / 2, z}, {0.35f, h, 0.35f}, frameC, 0, P_WOOD);
+            Box({x, top, z}, {3.55f, 0.35f, 0.35f}, frameC, 0, P_WOOD);
+        }
+        Box({x, top, (z0 + z1) / 2}, {0.3f, 0.3f, z1 - z0}, frameC, 0, P_WOOD);
+        i = j + 1;
     }
-    Box({0, 8.95f, 101}, {0.3f, 0.3f, 16.8f}, frameC, 0, P_WOOD);
     for (auto& q : pends) {
         Vector3 b = BobPos(q);
         Capsule(q.pivot, b, 0.045f, 0.045f, {60, 60, 64, 255}, P_METAL);
@@ -2031,7 +2175,7 @@ static net::PlayerState MyState() {
     s.facing = pl.facing; s.walk = pl.walk; s.vy = pl.vel.y;
     s.amt = fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK);
     s.tumbleAngle = pl.tumbleAngle; s.tax = pl.tumbleAxis.x; s.taz = pl.tumbleAxis.z;
-    s.flags = (pl.grounded ? 1 : 0) | (pl.tumble > 0 ? 2 : 0) | (pl.dead > 0 ? 4 : 0) | (pl.finished ? 8 : 0);
+    s.flags = (pl.grounded ? 1 : 0) | (pl.tumble > 0 ? 2 : 0) | (pl.dead > 0 ? 4 : 0) | (pl.finished ? 8 : 0) | (((pl.level + 1) & 3) << 4);
     s.checkpoint = (uint8_t)pl.checkpoint;
     s.deaths = (uint16_t)pl.deaths;
     s.time = pl.time;
@@ -2060,30 +2204,36 @@ static void SaveSettings() {
     fclose(f);
 }
 
-static std::string GhostPath() { return SettingsDir() + "/bestrun.bin"; }
+static std::string GhostPath(int level) {
+    const char* file[3] = {"bestrun_easy.bin", "bestrun.bin", "bestrun_hard.bin"};
+    return SettingsDir() + "/" + file[level];
+}
 
 static void SaveGhost() {
-    FILE* f = fopen(GhostPath().c_str(), "wb");
+    if (pl.level < 0) return;
+    FILE* f = fopen(GhostPath(pl.level).c_str(), "wb");
     if (!f) return;
-    uint32_t n = (uint32_t)ghostBest.size();
+    uint32_t n = (uint32_t)GhostBest().size();
     fwrite("SOG2", 1, 4, f);
-    fwrite(&ghostBestTime, sizeof ghostBestTime, 1, f);
+    fwrite(&GhostBestTime(), sizeof GhostBestTime(), 1, f);
     fwrite(&n, sizeof n, 1, f);
-    fwrite(ghostBest.data(), sizeof(GhostFrame), n, f);
+    fwrite(GhostBest().data(), sizeof(GhostFrame), n, f);
     fclose(f);
 }
 
 static void LoadGhost() {
-    FILE* f = fopen(GhostPath().c_str(), "rb");
-    if (!f) return;
+    for (int level = 0; level < 3; level++) {
+    FILE* f = fopen(GhostPath(level).c_str(), "rb");
+    if (!f) continue;
     char magic[4] = {};
     uint32_t n = 0;
     float t = 0;
     if (fread(magic, 1, 4, f) == 4 && !memcmp(magic, "SOG2", 4) && fread(&t, sizeof t, 1, f) == 1 && fread(&n, sizeof n, 1, f) == 1 && n < 200000) {
         std::vector<GhostFrame> frames(n);
-        if (fread(frames.data(), sizeof(GhostFrame), n, f) == n && t > 0) { ghostBest.swap(frames); ghostBestTime = t; }
+        if (fread(frames.data(), sizeof(GhostFrame), n, f) == n && t > 0) { ghostBests[level].swap(frames); ghostTimes[level] = t; }
     }
     fclose(f);
+    }
 }
 
 static void LoadSettings() {
@@ -2324,8 +2474,14 @@ static void BuildScenery() {
     for (int i = 0; i < 26; i++) {   // spires: far ones tall, near ones shorter
         float side = i % 2 ? 1.0f : -1.0f;
         bool near = i < 8;
-        float x = side * (near ? Rand(36, 60) : Rand(75, 260));
-        float z = Rand(-60, 300);
+        float x = 0, z = 0;
+        for (int tries = 0; tries < 50; tries++) {   // keep clear of the lobby and the three courses
+            x = side * (near ? Rand(28, 60) : Rand(105, 260));
+            z = Rand(-60, 300);
+            bool clear = true;
+            for (float cx : {-80.0f, 0.0f, 80.0f}) if (fabsf(x - cx) < 22 && z > -80 && z < 235) clear = false;
+            if (clear) break;
+        }
         float h = near ? Rand(16, 32) : Rand(40, 120), w = near ? Rand(4, 8) : Rand(14, 34);
         scenery.push_back({{x, -12 + h * 0.3f, z}, {w, h, w * Rand(0.7f, 1.0f)}, Rand(0, 6.28f), i % 3, i % 4 ? cliff : dark});
         for (int k = 0; k < 3; k++) {   // boulders at its foot
@@ -2336,12 +2492,13 @@ static void BuildScenery() {
     for (int i = 0; i < 9; i++) {   // floating rocks in the distance
         float side = i % 2 ? 1.0f : -1.0f;
         float sz = Rand(3, 9);
-        scenery.push_back({{side * Rand(22, 70), Rand(12, 34), Rand(0, 220)}, {sz, sz * Rand(1.2f, 2.2f), sz * Rand(0.7f, 1.0f)}, Rand(0, 6.28f), 3, cliff});
+        float fxr = side * Rand(24, 56) + (i % 3 == 0 ? side * 80 : 0);   // between and beside the courses
+        scenery.push_back({{fxr, Rand(14, 34), Rand(0, 220)}, {sz, sz * Rand(1.2f, 2.2f), sz * Rand(0.7f, 1.0f)}, Rand(0, 6.28f), 3, cliff});
     }
     for (auto& p : plats)
-        if (p.kind == CHECKPOINT && p.pat == P_MOSSY) {
+        if ((p.kind == CHECKPOINT || p.level < 0) && p.pat == P_MOSSY) {
             for (int level = 1; level <= 2; level++) {   // medium draws one half of the blades, high both
-                Mesh gm = MakeGrass(p.size.x, p.size.z, 1.4f, 85);
+                Mesh gm = MakeGrass(p.size.x, p.size.z, p.kind == CHECKPOINT ? 1.4f : 0.0f, 85);
                 grassPatches.push_back({LoadModelFromMesh(gm), {p.base.x, p.base.y + p.size.y * 0.5f, p.base.z}, p.color, level});
                 grassPatches.back().model.materials[0].shader = lit;
             }
@@ -2583,6 +2740,7 @@ int main(int argc, char** argv) {
         if (alive && IsKeyPressed(KEY_SPACE)) pl.jumpBuf = 0.12f;
         if (alive && IsKeyPressed(KEY_R)) Die();
         if (!menuOpen && pl.finished && IsKeyPressed(KEY_ENTER)) FullReset();
+        if (!menuOpen && pl.level >= 0 && IsKeyPressed(KEY_L)) GoToLobby();
 
         // ---- network ----
         if (client) {
@@ -2593,7 +2751,7 @@ int main(int argc, char** argv) {
                 if (fm.kind == net::FORCE_TELEPORT) { pl.pos = {fm.x, fm.y, fm.z}; pl.vel = {0, 0, 0}; Toast("The admin moved you"); }
                 else if (fm.kind == net::FORCE_CHECKPOINT) {
                     for (auto& p : plats)
-                        if (p.kind == CHECKPOINT && p.cp == fm.value) { pl.checkpoint = fm.value; pl.spawn = SpawnOn(p); Respawn(); }
+                        if (p.kind == CHECKPOINT && p.level == pl.level && p.cp == fm.value) { pl.checkpoint = fm.value; pl.spawn = SpawnOn(p); Respawn(); }
                 } else if (fm.kind == net::FORCE_RESET) { FullReset(); Toast("The admin restarted the run"); }
             }
             client->forces.clear();
@@ -2615,7 +2773,9 @@ int main(int argc, char** argv) {
         presence.Update(cfg.discordOn, cfg.discordAppId, GetTime());
         if (!presence.joinRequest.empty()) { std::string j = presence.joinRequest; presence.joinRequest.clear(); StartJoin(j); joinEdit = j; }
         if (presence.Ready()) {
-            std::string details = pl.finished ? "Finished the obby" : TextFormat("Stage %d of 8", pl.checkpoint);
+            std::string details = pl.level < 0 ? "In the lobby"
+                                : pl.finished ? TextFormat("Finished %s", levels[pl.level].name)
+                                : TextFormat("%s: stage %d of %d", levels[pl.level].name, pl.checkpoint, levels[pl.level].stages);
             std::string state = "Playing solo", party, secret;
             int size = 1;
             if (client && client->connected) {
@@ -2664,15 +2824,20 @@ int main(int argc, char** argv) {
             float above = pl.pos.y + 11.5f;
             sfx::UpdateAmbience(Clamp(1.0f - above / 40.0f, 0.2f, 1.0f) * 0.5f, 0.1f + Clamp(above / 25.0f, 0.0f, 1.0f) * 0.18f);
         }
-        if (!pl.finished) pl.time += frame;
+        if (!pl.finished && pl.level >= 0) pl.time += frame;
+        if (pl.level < 0 && pl.dead <= 0 && !menuOpen)   // walk into a portal to start a level
+            for (int i = 0; i < 3; i++) {
+                Vector3 c = Vector3Add(levels[i].portal, {0, 0.6f + PORTAL_HALF.y, 0});
+                if (Overlap(pl.pos, pl.half, c, PORTAL_HALF)) { StartLevel(i); sfx::Play(sfx::CHECKPOINT, 0.6f, 0.8f); break; }
+            }
         {   // record this run; keep it if it beats the best
             static bool wasFinished = false;
-            if (!pl.finished)
+            if (!pl.finished && pl.level >= 0)
                 while (ghostRec.size() <= (size_t)(pl.time / GHOST_DT) && ghostRec.size() < 200000) ghostRec.push_back({MyPose(), pl.dead > 0, pl.checkpoint});
-            if (pl.finished && !wasFinished && !ghostRec.empty() && (ghostBestTime <= 0 || pl.time < ghostBestTime)) {
+            if (pl.finished && !wasFinished && !ghostRec.empty() && (GhostBestTime() <= 0 || pl.time < GhostBestTime())) {
                 newBest = true;
-                ghostBest = ghostRec;
-                ghostBestTime = pl.time;
+                GhostBest() = ghostRec;
+                GhostBestTime() = pl.time;
                 SaveGhost();
             }
             wasFinished = pl.finished;
@@ -2705,6 +2870,7 @@ int main(int argc, char** argv) {
                 v.dead = (s.flags & 4) != 0;
                 v.finished = (s.flags & 8) != 0;
                 v.checkpoint = s.checkpoint;
+                v.level = ((s.flags >> 4) & 3) - 1;
                 v.deaths = s.deaths;
                 v.time = s.time;
                 v.name = client->remotes[id].name;
@@ -2793,12 +2959,12 @@ int main(int argc, char** argv) {
         DrawVolcanoSmoke();
         EndBlendMode();
         rlEnableDepthMask();
-        if (showGhost && !pl.finished && ghostBest.size() > 1) {   // the best run, replayed at the same run time
+        if (showGhost && !pl.finished && pl.level >= 0 && GhostBest().size() > 1) {   // the best run, replayed at the same run time
             float ft = pl.time / GHOST_DT;
-            size_t i = std::min((size_t)ft, ghostBest.size() - 2);
+            size_t i = std::min((size_t)ft, GhostBest().size() - 2);
             float k = Clamp(ft - i, 0, 1);
-            const GhostFrame &a = ghostBest[i], &b = ghostBest[i + 1];
-            bool ended = (size_t)ft >= ghostBest.size() - 1;
+            const GhostFrame &a = GhostBest()[i], &b = GhostBest()[i + 1];
+            bool ended = (size_t)ft >= GhostBest().size() - 1;
             if (!a.dead && !b.dead && !ended) {
                 Pose g = a.pose;
                 g.pos = Vector3Lerp(a.pose.pos, b.pose.pos, k);
@@ -2928,27 +3094,44 @@ int main(int argc, char** argv) {
             Text(rv.name.c_str(), sp2.x, sp2.y, 20, WHITE, true);
         }
 
-        float hudH = ghostBestTime > 0 ? 118 : 92;
-        DrawRectangleRounded({16, 16, 210, hudH}, 0.25f, 10, Fade(BLACK, 0.4f));
-        Text(TextFormat("%d:%05.2f", mins, secs), 30, 24, 40, WHITE);
-        Text(TextFormat("Deaths  %d", pl.deaths), 30, 72, 22, {255, 220, 220, 255});
-        if (ghostBestTime > 0)
-            Text(TextFormat("Best  %d:%05.2f", (int)ghostBestTime / 60, fmodf(ghostBestTime, 60)), 30, 98, 22, {150, 215, 255, 255});
+        float hudH = pl.level < 0 ? -10 : GhostBestTime() > 0 ? 118 : 92;
+        if (pl.level >= 0) {   // run timer, deaths and best time
+            DrawRectangleRounded({16, 16, 210, hudH}, 0.25f, 10, Fade(BLACK, 0.4f));
+            Text(TextFormat("%d:%05.2f", mins, secs), 30, 24, 40, WHITE);
+            Text(TextFormat("Deaths  %d", pl.deaths), 30, 72, 22, {255, 220, 220, 255});
+            if (GhostBestTime() > 0)
+                Text(TextFormat("Best  %d:%05.2f", (int)GhostBestTime() / 60, fmodf(GhostBestTime(), 60)), 30, 98, 22, {150, 215, 255, 255});
+        }
         if (cfg.showFps) Text(TextFormat("%d FPS", GetFPS()), 30, 26 + hudH, 20, {200, 255, 200, 255});
 
-        int stage = pl.finished ? 8 : pl.checkpoint;
+        int stages = pl.level >= 0 ? levels[pl.level].stages : 0;
+        int stage = pl.finished ? stages : pl.checkpoint;
         float bw = 300, bx = sw / 2.0f - bw / 2;
-        DrawRectangleRounded({bx - 16, 14, bw + 32, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
-        Text(TextFormat("Stage %d / 8", stage), sw / 2.0f, 20, 28, WHITE, true);
-        for (int i = 0; i < 8; i++) {
-            float seg = (bw - 7 * 6) / 8;
-            DrawRectangleRounded({bx + i * (seg + 6), 58, seg, 12}, 1.0f, 6, i < stage ? Color{90, 230, 130, 255} : Fade(WHITE, 0.25f));
+        if (pl.level >= 0) {
+            DrawRectangleRounded({bx - 16, 14, bw + 32, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
+            Text(TextFormat("%s   stage %d / %d", levels[pl.level].name, stage, stages), sw / 2.0f, 20, 28, WHITE, true);
+            for (int i = 0; i < stages; i++) {
+                float seg = (bw - (stages - 1) * 6) / stages;
+                DrawRectangleRounded({bx + i * (seg + 6), 58, seg, 12}, 1.0f, 6, i < stage ? Color{90, 230, 130, 255} : Fade(WHITE, 0.25f));
+            }
+        } else {   // the lobby: names and best times over the portals
+            DrawRectangleRounded({bx - 46, 14, bw + 92, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
+            Text("Lobby", sw / 2.0f, 18, 30, WHITE, true);
+            Text("Walk into a portal to pick a level", sw / 2.0f, 54, 20, LIGHTGRAY, true);
+            Vector3 camF2 = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+            for (int i = 0; i < 3; i++) {
+                Vector3 at = Vector3Add(levels[i].portal, {0, 6.7f, 0});
+                if (Vector3DotProduct(Vector3Subtract(at, cam.position), camF2) <= 0) continue;
+                Vector2 sp3 = GetWorldToScreenEx(at, cam, sw, shh);
+                Text(levels[i].name, sp3.x, sp3.y - 30, 34, levels[i].color, true);
+                if (ghostTimes[i] > 0) Text(TextFormat("Best %d:%05.2f", (int)ghostTimes[i] / 60, fmodf(ghostTimes[i], 60)), sp3.x, sp3.y + 8, 20, WHITE, true);
+            }
         }
 
         if (client) {   // player list
-            struct Row { std::string name; int stage; bool fin; float time; bool me; };
-            std::vector<Row> rows = {{std::string(client->name) + " (you)", stage, pl.finished, pl.time, true}};
-            for (auto& rv : remoteViews) rows.push_back({rv.name, rv.finished ? 8 : rv.checkpoint, rv.finished, rv.time, false});
+            struct Row { std::string name; int stage; bool fin; float time; bool me; int level; };
+            std::vector<Row> rows = {{std::string(client->name) + " (you)", stage, pl.finished, pl.time, true, pl.level}};
+            for (auto& rv : remoteViews) rows.push_back({rv.name, rv.checkpoint, rv.finished, rv.time, false, rv.level});
             std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
                 if (a.fin != b.fin) return a.fin;
                 if (a.fin) return a.time < b.time;
@@ -2961,8 +3144,10 @@ int main(int argc, char** argv) {
                 float y = ly + 40 + i * 26;
                 Color c = rows[i].me ? Color{255, 230, 120, 255} : WHITE;
                 Text(rows[i].name.c_str(), lx + 14, y, 19, c);
-                const char* rt = rows[i].fin ? TextFormat("%d:%05.2f", (int)(rows[i].time / 60), fmodf(rows[i].time, 60))
-                                             : TextFormat("Stage %d", rows[i].stage);
+                int lv = rows[i].level;
+                const char* rt = lv < 0 ? "Lobby"
+                               : rows[i].fin ? TextFormat("%s %d:%05.2f", levels[lv].name, (int)(rows[i].time / 60), fmodf(rows[i].time, 60))
+                               : TextFormat("%s %d/%d", levels[lv].name, rows[i].stage, levels[lv].stages);
                 Text(rt, lx + lw - 14 - MeasureTextEx(font, rt, 19, 1).x, y, 19, c);
             }
             if (!menuOpen) {
@@ -2989,18 +3174,18 @@ int main(int argc, char** argv) {
         if (showHelp && !menuOpen) {
             DrawRectangleRounded({16, (float)shh - 160, 400, 144}, 0.15f, 10, Fade(BLACK, 0.4f));
             const char* lines[] = {"WASD  move", "Space  jump (hold to keep jumping)", "Right mouse  look around",
-                                   "Shift  shift lock    Scroll  zoom", "R  reset    G  ghost    H  hide this    Esc  menu"};
+                                   "Shift  shift lock    Scroll  zoom", "R  reset   G  ghost   L  lobby   H  hide   Esc  menu"};
             for (int i = 0; i < 5; i++) Text(lines[i], 30, shh - 150.0f + i * 26, 20, WHITE);
         }
 
         if (pl.finished && !menuOpen) {
             float w = 520, h = 270, x = sw / 2.0f - w / 2, y = shh / 2.0f - h / 2;
             DrawRectangleRounded({x, y, w, h}, 0.15f, 10, Fade(BLACK, 0.7f));
-            Text("You beat the obby!", sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
+            Text(TextFormat("You beat %s!", levels[std::max(pl.level, 0)].name), sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
             Text(TextFormat("Time %d:%05.2f      Deaths %d", mins, secs, pl.deaths), sw / 2.0f, y + 110, 28, WHITE, true);
             if (newBest) Text("New personal best!", sw / 2.0f, y + 155, 28, {120, 220, 255, 255}, true);
-            else Text(TextFormat("Best %d:%05.2f", (int)ghostBestTime / 60, fmodf(ghostBestTime, 60)), sw / 2.0f, y + 155, 26, {150, 215, 255, 255}, true);
-            Text("Press Enter to play again", sw / 2.0f, y + 205, 24, LIGHTGRAY, true);
+            else Text(TextFormat("Best %d:%05.2f", (int)GhostBestTime() / 60, fmodf(GhostBestTime(), 60)), sw / 2.0f, y + 155, 26, {150, 215, 255, 255}, true);
+            Text("Enter  play again        L  back to lobby", sw / 2.0f, y + 205, 24, LIGHTGRAY, true);
         }
 
         // ---- Esc menu ----
@@ -3024,7 +3209,8 @@ int main(int argc, char** argv) {
             if (ui.Button({bx2, by + 168, 170, 44}, "Discord", menuPage == 3)) menuPage = 3;
             float nb = by + 224;
             if (admin) { if (ui.Button({bx2, nb, 170, 44}, "Admin", menuPage == 2)) menuPage = 2; nb += 56; }
-            if (ui.Button({bx2, nb, 170, 44}, "Restart run")) { FullReset(); menuOpen = false; }
+            if (ui.Button({bx2, nb, 170, 44}, pl.level >= 0 ? "Restart level" : "Respawn")) { FullReset(); menuOpen = false; }
+            if (pl.level >= 0 && ui.Button({bx2, nb + 56, 170, 44}, "Back to lobby")) { GoToLobby(); menuOpen = false; }
             if (ui.Button({bx2, Y + H - 64, 170, 44}, "Quit game")) quit = true;
 
             float cx = X + 220, cy = Y + 76, cw = W - 244, rh2 = 29;
