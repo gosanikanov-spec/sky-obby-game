@@ -1043,22 +1043,48 @@ static Matrix Basis(Vector3 X, Vector3 Y, Vector3 Z) {
 
 static Vector3 Swing(float a, float splay = 0) { return Vector3Normalize({splay, -cosf(a), sinf(a)}); }
 
-static void DrawHand(Vector3 wrist, Vector3 Y, Vector3 out, Vector3 fwd, Color skin) {
+// A rotation whose Y axis points along dir, with Z kept as close to fwd as possible.
+static Matrix AlongY(Vector3 dir, Vector3 fwd) {
+    Vector3 Y = Vector3Normalize(dir);
+    Vector3 X = Vector3CrossProduct(Y, fwd);
+    if (Vector3Length(X) < 1e-4f) X = Vector3CrossProduct(Y, {1, 0, 0});
+    X = Vector3Normalize(X);
+    return Basis(X, Y, Vector3CrossProduct(X, Y));
+}
+
+static Color Mix(Color a, Color b, float t) {
+    return {(unsigned char)(a.r + (b.r - a.r) * t), (unsigned char)(a.g + (b.g - a.g) * t), (unsigned char)(a.b + (b.b - a.b) * t), 255};
+}
+
+// Hand: palm, four fingers in two curled segments, thumb. Y runs from wrist to fingertips,
+// out points away from the body (the back of the hand), fwd is the body's forward direction.
+static void DrawHand(Vector3 wrist, Vector3 Y, Vector3 out, Vector3 fwd, Color skin, float curl) {
     Vector3 X = Vector3Normalize(Vector3Subtract(out, Vector3Scale(Y, Vector3DotProduct(out, Y))));
     Vector3 Z = Vector3Normalize(Vector3CrossProduct(X, Y));
     if (Vector3DotProduct(Z, fwd) < 0) Z = Vector3Negate(Z);
+    auto At = [&](float x, float y, float z) { return Vector3Add(wrist, Vector3Add(Vector3Scale(X, x), Vector3Add(Vector3Scale(Y, y), Vector3Scale(Z, z)))); };
     Matrix rot = Basis(X, Y, Z);
-    Ellipsoid(Vector3Add(wrist, Vector3Scale(Y, 0.045f)), {0.017f, 0.048f, 0.04f}, skin, P_SKIN, rot);
-    float lens[4] = {0.058f, 0.07f, 0.074f, 0.066f};
+    Ellipsoid(At(0, 0.012f, 0), {0.02f, 0.026f, 0.03f}, skin, P_SKIN, rot);            // wrist
+    Ellipsoid(At(0.002f, 0.052f, 0), {0.019f, 0.05f, 0.045f}, skin, P_SKIN, rot);      // palm
+    Ellipsoid(At(-0.008f, 0.04f, 0.026f), {0.016f, 0.034f, 0.02f}, skin, P_SKIN, rot); // thumb pad
+    float lens[4] = {0.072f, 0.082f, 0.078f, 0.062f};
     for (int i = 0; i < 4; i++) {
-        float off = (i - 1.5f) * 0.019f;
-        Vector3 knuckle = Vector3Add(Vector3Add(wrist, Vector3Scale(Y, 0.088f)), Vector3Scale(Z, off));
-        Vector3 tip = Vector3Add(Vector3Add(knuckle, Vector3Scale(Y, lens[i] * 0.8f)), Vector3Scale(X, -lens[i] * 0.4f));
-        Capsule(knuckle, tip, 0.0095f, 0.0078f, skin, P_SKIN);
+        float off = (1.5f - i) * 0.0215f;   // index finger toward the front
+        Vector3 k = At(0, 0.098f - fabsf(i - 1.3f) * 0.006f, off);
+        float c1 = 0.25f + curl, c2 = 0.45f + curl * 1.4f;
+        Vector3 d1 = Vector3Normalize(Vector3Subtract(Vector3Scale(Y, cosf(c1)), Vector3Scale(X, sinf(c1))));
+        Vector3 d2 = Vector3Normalize(Vector3Subtract(Vector3Scale(Y, cosf(c1 + c2)), Vector3Scale(X, sinf(c1 + c2))));
+        Vector3 mid = Vector3Add(k, Vector3Scale(d1, lens[i] * 0.55f));
+        Vector3 tip = Vector3Add(mid, Vector3Scale(d2, lens[i] * 0.45f));
+        float r = i == 3 ? 0.0085f : 0.0098f;
+        Capsule(k, mid, r, r * 0.92f, skin, P_SKIN);
+        Capsule(mid, tip, r * 0.92f, r * 0.8f, skin, P_SKIN);
     }
-    Vector3 tb = Vector3Add(Vector3Add(Vector3Add(wrist, Vector3Scale(Y, 0.03f)), Vector3Scale(Z, 0.032f)), Vector3Scale(X, -0.01f));
-    Vector3 tt = Vector3Add(Vector3Add(Vector3Add(tb, Vector3Scale(Y, 0.042f)), Vector3Scale(Z, 0.024f)), Vector3Scale(X, -0.022f));
-    Capsule(tb, tt, 0.012f, 0.009f, skin, P_SKIN);
+    Vector3 tb = At(-0.012f, 0.03f, 0.034f);
+    Vector3 tm = Vector3Add(tb, Vector3Add(Vector3Scale(Y, 0.03f), Vector3Add(Vector3Scale(Z, 0.02f), Vector3Scale(X, -0.012f))));
+    Vector3 tt = Vector3Add(tm, Vector3Add(Vector3Scale(Y, 0.028f), Vector3Add(Vector3Scale(Z, 0.006f), Vector3Scale(X, -0.016f))));
+    Capsule(tb, tm, 0.0125f, 0.011f, skin, P_SKIN);
+    Capsule(tm, tt, 0.011f, 0.009f, skin, P_SKIN);
 }
 
 // A smooth body section with an oval cross-section (wider than deep), narrowing by k from a to b.
@@ -1076,93 +1102,160 @@ static void OvalTube(Matrix rot, Vector3 a, Vector3 b, float rx, float rz, float
     DrawPart(tube, m, {rx, len, rz}, c, pattern, 0, k);
 }
 
+// The character is about 1.8 m tall with adult proportions: the hip joints sit at the pose
+// position, the soles 0.91 m below and the top of the head 0.9 m above.
 static void DrawCharacter(const Pose& p, const Look& lk) {
     Matrix rot = MatrixRotateY(p.facing);
     if (p.tumbling) rot = MatrixMultiply(rot, MatrixRotate(p.tAxis, p.tAngle));
-    Matrix body = MatrixMultiply(rot, MatrixTranslate(p.pos.x, p.pos.y, p.pos.z));
-    auto W = [&](Vector3 v) { return Vector3Transform(v, body); };
-    auto Dir = [&](Vector3 v) { return Vector3Transform(v, rot); };
 
-    float s = sinf(p.walk), amt = p.amt;
-    float legL = 0, legR = 0, kneeL = 0.06f, kneeR = 0.06f, armL = 0.05f, armR = 0.05f, elbow = 0.2f, splay = 0.12f;
+    float s = sinf(p.walk), c = cosf(p.walk), amt = p.amt;
+    float legL = 0, legR = 0, kneeL = 0.06f, kneeR = 0.06f, armL = 0.04f, armR = 0.04f, elbow = 0.18f, splay = 0.1f;
+    float bob = 0, twist = 0, lean = 0, sway = 0, curl = 0.15f;
     if (p.tumbling) {
         float f = worldTime * 18;
         legL = sinf(f) * 0.9f; legR = -sinf(f) * 0.9f; kneeL = kneeR = 0.6f;
-        armL = 2.2f + sinf(f * 1.3f); armR = 2.2f - sinf(f * 1.1f); splay = 0.5f;
+        armL = 2.2f + sinf(f * 1.3f); armR = 2.2f - sinf(f * 1.1f); splay = 0.5f; curl = 0.5f;
     } else if (!p.grounded) {
-        if (p.vy > 0) { legL = 0.7f; kneeL = 1.2f; legR = -0.15f; kneeR = 0.35f; armL = armR = 2.6f; elbow = 0.25f; splay = 0.2f; }
-        else { legL = 0.3f; kneeL = 0.6f; legR = -0.1f; kneeR = 0.45f; armL = armR = 1.7f; elbow = 0.35f; splay = 0.5f; }
+        if (p.vy > 0) { legL = 0.75f; kneeL = 1.25f; legR = -0.15f; kneeR = 0.35f; armL = armR = 2.6f; elbow = 0.25f; splay = 0.2f; lean = -0.05f; }
+        else { legL = 0.3f; kneeL = 0.6f; legR = -0.1f; kneeR = 0.45f; armL = armR = 1.7f; elbow = 0.35f; splay = 0.5f; lean = 0.08f; }
+        curl = 0.05f;
     } else {
         legL = s * 0.6f * amt; legR = -s * 0.6f * amt;
-        kneeL = 0.06f + fmaxf(0.0f, -cosf(p.walk)) * 0.85f * amt;
-        kneeR = 0.06f + fmaxf(0.0f, cosf(p.walk)) * 0.85f * amt;
-        armL = 0.05f - s * 0.5f * amt; armR = 0.05f + s * 0.5f * amt;
-        elbow = 0.2f + 0.4f * amt;
+        kneeL = 0.06f + fmaxf(0.0f, -c) * 0.85f * amt;
+        kneeR = 0.06f + fmaxf(0.0f, c) * 0.85f * amt;
+        armL = 0.04f - s * 0.5f * amt; armR = 0.04f + s * 0.5f * amt;
+        elbow = 0.18f + 0.45f * amt;
+        bob = -fabsf(s) * 0.035f * amt + 0.012f * amt;   // lowest when the legs are apart
+        twist = s * 0.14f * amt;                         // shoulders turn against the hips
+        sway = c * 0.012f * amt;                         // weight shifts over the standing foot
+        lean = 0.07f * amt;
+        curl = 0.15f + 0.2f * amt;
     }
     float breathe = (p.grounded && amt < 0.1f) ? sinf(worldTime * 2.2f) * 0.004f : 0;
-    Color belt = {50, 36, 28, 255}, lips = {176, 104, 96, 255}, white = {240, 240, 236, 255};
-    Color iris = {84, 58, 36, 255}, dark = {14, 12, 12, 255};
 
-    // legs: hip, knee, ankle, sneaker
+    // Two frames: hips (legs, pelvis) and chest (torso, arms, head), which twists and leans at the waist.
+    Vector3 root = Vector3Add(p.pos, Vector3Transform({sway, bob, 0}, rot));
+    Matrix hipRot = MatrixMultiply(MatrixRotateY(-twist * 0.5f), rot);
+    Matrix chestRot = MatrixMultiply(MatrixMultiply(MatrixRotateY(twist * 0.5f), MatrixRotateX(lean)), rot);
+    Vector3 waist = {0, 0.12f, 0};
+    auto H = [&](Vector3 v) { return Vector3Add(root, Vector3Transform(v, hipRot)); };
+    auto C = [&](Vector3 v) { return Vector3Add(Vector3Add(root, Vector3Transform(waist, hipRot)), Vector3Transform(Vector3Subtract(v, waist), chestRot)); };
+    Vector3 fwdC = Vector3Transform({0, 0, 1}, chestRot), fwdH = Vector3Transform({0, 0, 1}, hipRot);
+
+    Color skin = lk.skin, shade = Mix(skin, {120, 60, 50, 255}, 0.25f);
+    Color lips = Mix(skin, {168, 84, 82, 255}, 0.5f), white = {238, 236, 230, 255};
+    Color iris = {78, 56, 36, 255}, dark = {14, 12, 12, 255}, belt = {46, 34, 26, 255}, buckle = {170, 170, 175, 255};
+    Color shirtDark = Mix(lk.shirt, {0, 0, 0, 255}, 0.18f), shoeDark = Mix(lk.shoe, {0, 0, 0, 255}, 0.3f);
+
+    // ---- legs: thigh, calf, ankle, sneaker ----
     for (int side = -1; side <= 1; side += 2) {
         float lg = side < 0 ? legL : legR, kn = side < 0 ? kneeL : kneeR;
-        Vector3 hip = {side * 0.09f, -0.04f, 0};
-        Vector3 knee = Vector3Add(hip, Vector3Scale(Swing(lg), 0.41f));
-        Vector3 ankle = Vector3Add(knee, Vector3Scale(Swing(lg - kn), 0.40f));
-        Capsule(W(hip), W(knee), 0.08f, 0.056f, lk.pants, P_FABRIC);
-        Capsule(W(knee), W(ankle), 0.055f, 0.04f, lk.pants, P_FABRIC);
-        Matrix footRot = MatrixMultiply(MatrixRotateX(-(lg - kn) * 0.5f), rot);
-        Vector3 a = W(ankle);
-        Ellipsoid(Vector3Add(a, Vector3Transform({0, -0.02f, 0.045f}, footRot)), {0.049f, 0.04f, 0.115f}, lk.shoe, P_FABRIC, footRot);
-        Ellipsoid(Vector3Add(a, Vector3Transform({0, -0.046f, 0.045f}, footRot)), {0.053f, 0.013f, 0.122f}, white, P_RUBBER, footRot);
+        Vector3 hip = {side * 0.095f, 0, 0};
+        Vector3 thighDir = Swing(lg, side * 0.03f), shinDir = Swing(lg - kn, side * 0.015f);
+        Vector3 knee = Vector3Add(hip, Vector3Scale(thighDir, 0.42f));
+        Vector3 ankle = Vector3Add(knee, Vector3Scale(shinDir, 0.41f));
+        Matrix thighRot = MatrixMultiply(AlongY(Vector3Negate(thighDir), {0, 0, 1}), hipRot);
+        Matrix shinRot = MatrixMultiply(AlongY(Vector3Negate(shinDir), {0, 0, 1}), hipRot);
+        Capsule(H(hip), H(knee), 0.088f, 0.062f, lk.pants, P_FABRIC);
+        Ellipsoid(H(Vector3Lerp(hip, knee, 0.3f)), {0.08f, 0.16f, 0.084f}, lk.pants, P_FABRIC, thighRot);
+        Capsule(H(knee), H(ankle), 0.06f, 0.05f, lk.pants, P_FABRIC);
+        Vector3 back = Vector3Transform({0, 0, -1}, AlongY(Vector3Negate(shinDir), {0, 0, 1}));
+        Ellipsoid(H(Vector3Add(Vector3Lerp(knee, ankle, 0.3f), Vector3Scale(back, 0.014f))), {0.06f, 0.12f, 0.062f}, lk.pants, P_FABRIC, shinRot);
+        Ellipsoid(H(Vector3Add(ankle, Vector3Scale(shinDir, -0.03f))), {0.056f, 0.03f, 0.058f}, lk.pants, P_FABRIC, shinRot);   // hem
+
+        Matrix footRot = MatrixMultiply(MatrixRotateX(-(lg - kn) * 0.5f), hipRot);
+        Vector3 a = H(ankle);
+        auto F = [&](float x, float y, float z) { return Vector3Add(a, Vector3Transform({x * side, y, z}, footRot)); };
+        Ellipsoid(F(0, -0.035f, 0.045f), {0.05f, 0.045f, 0.12f}, lk.shoe, P_FABRIC, footRot);          // upper
+        Ellipsoid(F(0, -0.035f, -0.03f), {0.047f, 0.05f, 0.058f}, lk.shoe, P_FABRIC, footRot);         // heel
+        Ellipsoid(F(0.004f, -0.05f, 0.125f), {0.047f, 0.03f, 0.068f}, lk.shoe, P_FABRIC, footRot);     // toe box
+        Ellipsoid(F(0, -0.005f, 0.075f), {0.027f, 0.016f, 0.062f}, shoeDark, P_FABRIC, MatrixMultiply(MatrixRotateX(0.32f), footRot));  // tongue
+        for (int k = 0; k < 3; k++)
+            Ellipsoid(F(0, 0.004f - k * 0.013f, 0.05f + k * 0.03f), {0.024f, 0.0035f, 0.006f}, white, P_FABRIC, MatrixMultiply(MatrixRotateX(0.32f), footRot));   // laces
+        Ellipsoid(F(0, -0.069f, 0.048f), {0.055f, 0.015f, 0.148f}, white, P_RUBBER, footRot);           // sole
     }
 
-    // torso: pelvis, belt, one smooth tapered trunk, rounded shoulders
-    Ellipsoid(W({0, 0.0f, 0}), {0.155f, 0.105f, 0.1f}, lk.pants, P_FABRIC, rot);
-    Ellipsoid(W({0, 0.075f, 0}), {0.147f, 0.024f, 0.098f}, belt, P_PLASTIC, rot);
-    OvalTube(rot, W({0, 0.09f, 0}), W({0, 0.44f + breathe, 0}), 0.14f, 0.093f, 1.2f, lk.shirt, P_FABRIC);
-    Ellipsoid(W({0, 0.09f, 0}), {0.14f, 0.04f, 0.093f}, lk.shirt, P_FABRIC, rot);
-    Ellipsoid(W({0, 0.45f + breathe, 0}), {0.175f, 0.105f, 0.112f}, lk.shirt, P_FABRIC, rot);
+    // ---- pelvis, seat, belt ----
+    Ellipsoid(H({0, 0.025f, 0}), {0.165f, 0.13f, 0.105f}, lk.pants, P_FABRIC, hipRot);
+    for (int side = -1; side <= 1; side += 2)
+        Ellipsoid(H({side * 0.062f, -0.025f, -0.045f}), {0.088f, 0.1f, 0.075f}, lk.pants, P_FABRIC, hipRot);   // seat
+    Ellipsoid(H({0, 0.125f, 0}), {0.157f, 0.024f, 0.108f}, belt, P_PLASTIC, hipRot);
+    Box(H({0, 0.125f, 0.108f}), {0.04f, 0.032f, 0.008f}, buckle, 0, P_METAL);
+
+    // ---- torso: waist, rib cage, chest, shoulders, collar ----
+    float b = breathe;
+    OvalTube(chestRot, C({0, 0.1f, 0}), C({0, 0.34f, 0}), 0.146f, 0.1f, 1.1f, lk.shirt, P_FABRIC);
+    Ellipsoid(C({0, 0.135f, 0}), {0.153f, 0.04f, 0.107f}, lk.shirt, P_FABRIC, chestRot);              // hem over the belt
+    Ellipsoid(C({0, 0.39f + b, 0.006f}), {0.166f, 0.17f, 0.118f}, lk.shirt, P_FABRIC, chestRot);      // rib cage and chest
     for (int side = -1; side <= 1; side += 2) {
-        Ellipsoid(W({side * 0.17f, 0.475f + breathe, 0}), {0.058f, 0.06f, 0.06f}, lk.shirt, P_FABRIC, rot);
-        Ellipsoid(W({side * 0.075f, 0.525f + breathe, -0.012f}), {0.085f, 0.045f, 0.065f}, lk.shirt, P_FABRIC, rot);   // trapezius
+        Ellipsoid(C({side * 0.085f, 0.43f + b, -0.045f}), {0.085f, 0.1f, 0.06f}, lk.shirt, P_FABRIC, chestRot);     // shoulder blade
+        Ellipsoid(C({side * 0.08f, 0.535f + b, -0.014f}), {0.1f, 0.042f, 0.066f}, lk.shirt, P_FABRIC,
+                  MatrixMultiply(MatrixRotateZ(-side * 0.32f), chestRot));                                                // trapezius, sloping down
     }
+    Ellipsoid(C({0, 0.49f + b, -0.004f}), {0.18f, 0.06f, 0.1f}, lk.shirt, P_FABRIC, chestRot);          // shoulder line
+    Ellipsoid(C({0, 0.57f + b, 0.004f}), {0.066f, 0.018f, 0.06f}, shirtDark, P_FABRIC, chestRot);     // collar
 
-    // arms: shoulder, elbow, wrist, hand with fingers
+    // ---- arms: deltoid, sleeve, biceps, forearm, hand ----
     for (int side = -1; side <= 1; side += 2) {
         float a = side < 0 ? armL : armR;
-        Vector3 sh = {side * 0.17f, 0.475f + breathe, 0};
-        Vector3 el = Vector3Add(sh, Vector3Scale(Swing(a, side * splay), 0.29f));
-        Vector3 hd = Vector3Add(el, Vector3Scale(Swing(a + elbow, side * splay * 0.6f), 0.25f));
-        Capsule(W(sh), W(el), 0.05f, 0.041f, lk.skin, P_SKIN);
-        Capsule(W(sh), W(Vector3Lerp(sh, el, 0.5f)), 0.06f, 0.054f, lk.shirt, P_FABRIC);
-        Capsule(W(el), W(hd), 0.04f, 0.029f, lk.skin, P_SKIN);
-        DrawHand(W(hd), Vector3Normalize(Dir(Vector3Subtract(hd, el))), Dir({(float)side, 0, 0}), Dir({0, 0, 1}), lk.skin);
+        Vector3 sh = {side * 0.183f, 0.49f + b, -0.005f};
+        Vector3 upDir = Swing(a, side * splay), loDir = Swing(a + elbow, side * splay * 0.6f);
+        Vector3 el = Vector3Add(sh, Vector3Scale(upDir, 0.29f));
+        Vector3 wr = Vector3Add(el, Vector3Scale(loDir, 0.25f));
+        Matrix upRot = MatrixMultiply(AlongY(Vector3Negate(upDir), {0, 0, 1}), chestRot);
+        Matrix loRot = MatrixMultiply(AlongY(Vector3Negate(loDir), {0, 0, 1}), chestRot);
+        Capsule(C(sh), C(el), 0.049f, 0.04f, skin, P_SKIN);
+        Ellipsoid(C(Vector3Lerp(sh, el, 0.55f)), {0.047f, 0.085f, 0.05f}, skin, P_SKIN, upRot);       // biceps / triceps
+        Ellipsoid(C(Vector3Add(sh, {side * 0.002f, -0.012f, 0})), {0.057f, 0.064f, 0.06f}, lk.shirt, P_FABRIC, upRot);   // deltoid
+        Capsule(C(Vector3Lerp(sh, el, 0.1f)), C(Vector3Lerp(sh, el, 0.48f)), 0.064f, 0.06f, lk.shirt, P_FABRIC);       // sleeve
+        Ellipsoid(C(Vector3Lerp(sh, el, 0.48f)), {0.06f, 0.012f, 0.06f}, shirtDark, P_FABRIC, upRot);   // sleeve hem
+        Ellipsoid(C(el), {0.042f, 0.04f, 0.042f}, skin, P_SKIN, loRot);
+        Capsule(C(el), C(wr), 0.041f, 0.029f, skin, P_SKIN);
+        Ellipsoid(C(Vector3Lerp(el, wr, 0.27f)), {0.046f, 0.08f, 0.04f}, skin, P_SKIN, loRot);       // forearm muscle
+        Vector3 Y = Vector3Transform(loDir, chestRot);
+        DrawHand(C(wr), Y, Vector3Transform({(float)side, 0, 0}, chestRot), fwdC, skin, curl);
     }
 
-    // neck, skull, jaw, face, hair (head drawn 10% larger around its center)
-    auto HP = [](Vector3 v) { return Vector3{v.x * 1.1f, 0.76f + (v.y - 0.76f) * 1.1f, v.z * 1.1f}; };
-    auto HS = [](Vector3 v) { return Vector3Scale(v, 1.1f); };
-    Capsule(W({0, 0.53f, 0}), W({0, 0.66f, 0}), 0.064f, 0.056f, lk.skin, P_SKIN);
-    Ellipsoid(W(HP({0, 0.79f, -0.008f})), HS({0.088f, 0.105f, 0.1f}), lk.skin, P_SKIN, rot);
-    Ellipsoid(W(HP({0, 0.735f, 0.022f})), HS({0.072f, 0.075f, 0.078f}), lk.skin, P_SKIN, rot);
-    Ellipsoid(W(HP({0, 0.69f, 0.05f})), HS({0.035f, 0.03f, 0.035f}), lk.skin, P_SKIN, rot);
+    // ---- neck and head ----
+    Capsule(C({0, 0.5f, -0.012f}), C({0, 0.7f, -0.004f}), 0.062f, 0.056f, skin, P_SKIN);
+    Ellipsoid(C({0, 0.6f, 0.02f}), {0.03f, 0.03f, 0.03f}, skin, P_SKIN, chestRot);   // throat
+    Matrix headRot = MatrixMultiply(MatrixMultiply(MatrixScale(1.06f, 1.06f, 1.06f), MatrixRotateX(-lean * 0.7f)), chestRot);   // keep looking ahead while leaning
+    Vector3 hc = {0, 0.69f, 0};
+    auto Hd = [&](float x, float y, float z) { return Vector3Add(C(hc), Vector3Transform(Vector3{x, y - hc.y - 0.018f, z}, headRot)); };
+    auto Rx = [&](float t) { return MatrixMultiply(MatrixRotateX(t), headRot); };
+
+    Ellipsoid(Hd(0, 0.8f, -0.012f), {0.078f, 0.094f, 0.098f}, skin, P_SKIN, headRot);          // cranium
+    Ellipsoid(Hd(0, 0.742f, 0.02f), {0.069f, 0.072f, 0.076f}, skin, P_SKIN, headRot);          // face
+    Ellipsoid(Hd(0, 0.714f, 0.018f), {0.061f, 0.046f, 0.068f}, skin, P_SKIN, Rx(0.32f));        // jaw
     for (int side = -1; side <= 1; side += 2) {
-        Ellipsoid(W(HP({side * 0.045f, 0.74f, 0.06f})), HS({0.035f, 0.03f, 0.03f}), lk.skin, P_SKIN, rot);
-        Ellipsoid(W(HP({side * 0.088f, 0.765f, -0.005f})), HS({0.013f, 0.03f, 0.022f}), lk.skin, P_SKIN, rot);
-        Ellipsoid(W(HP({side * 0.032f, 0.778f, 0.082f})), HS({0.012f, 0.012f, 0.012f}), white, P_EYE, rot);
-        Ellipsoid(W(HP({side * 0.032f, 0.778f, 0.0925f})), HS({0.0066f, 0.0066f, 0.003f}), iris, P_EYE, rot);
-        Ellipsoid(W(HP({side * 0.032f, 0.778f, 0.0952f})), HS({0.003f, 0.003f, 0.0012f}), dark, P_EYE, rot);
-        Ellipsoid(W(HP({side * 0.033f, 0.797f, 0.091f})), HS({0.02f, 0.0045f, 0.007f}), lk.hair, P_HAIR, rot);
-        Ellipsoid(W(HP({side * 0.075f, 0.79f, -0.01f})), HS({0.025f, 0.05f, 0.07f}), lk.hair, P_HAIR, rot);
+        float x = (float)side;
+        Ellipsoid(Hd(x * 0.078f, 0.778f, -0.006f), {0.011f, 0.029f, 0.019f}, skin, P_SKIN, headRot);     // ear
+        Ellipsoid(Hd(x * 0.083f, 0.778f, -0.006f), {0.006f, 0.019f, 0.012f}, shade, P_SKIN, headRot);    // ear bowl
+        // eye: ball, iris, pupil, upper and lower lids, brow
+        Vector3 e = {x * 0.031f, 0.784f, 0.072f};
+        Ellipsoid(Hd(e.x, e.y, e.z), {0.0125f, 0.0125f, 0.0125f}, white, P_EYE, headRot);
+        Ellipsoid(Hd(e.x, e.y, e.z + 0.0105f), {0.0062f, 0.0062f, 0.0026f}, iris, P_EYE, headRot);
+        Ellipsoid(Hd(e.x, e.y, e.z + 0.0128f), {0.0029f, 0.0029f, 0.0008f}, dark, P_EYE, headRot);
+        Ellipsoid(Hd(e.x, e.y + 0.0065f, e.z + 0.0015f), {0.0155f, 0.0085f, 0.0128f}, skin, P_SKIN, Rx(-0.25f));
+        Ellipsoid(Hd(e.x, e.y - 0.009f, e.z + 0.0005f), {0.0145f, 0.0055f, 0.0122f}, skin, P_SKIN, headRot);
+        Ellipsoid(Hd(e.x + x * 0.001f, 0.801f, 0.084f), {0.02f, 0.0042f, 0.0075f}, lk.hair, P_HAIR,
+                  MatrixMultiply(MatrixRotateZ(-x * 0.12f), headRot));                                           // eyebrow
+        Ellipsoid(Hd(x * 0.0095f, 0.748f, 0.09f), {0.007f, 0.006f, 0.007f}, skin, P_SKIN, headRot);      // nostril wing
+        Ellipsoid(Hd(x * 0.068f, 0.812f, -0.008f), {0.016f, 0.038f, 0.074f}, lk.hair, P_HAIR, headRot);  // hair over the ears
     }
-    Ellipsoid(W(HP({0, 0.765f, 0.093f})), HS({0.012f, 0.022f, 0.015f}), lk.skin, P_SKIN, rot);
-    Ellipsoid(W(HP({0, 0.745f, 0.103f})), HS({0.016f, 0.014f, 0.016f}), lk.skin, P_SKIN, rot);
-    Ellipsoid(W(HP({0, 0.712f, 0.092f})), HS({0.02f, 0.006f, 0.009f}), lips, P_SKIN, rot);
-    Ellipsoid(W(HP({0, 0.703f, 0.09f})), HS({0.018f, 0.006f, 0.009f}), lips, P_SKIN, rot);
-    Ellipsoid(W(HP({0, 0.815f, -0.01f})), HS({0.093f, 0.075f, 0.105f}), lk.hair, P_HAIR, rot);
-    Ellipsoid(W(HP({0, 0.775f, -0.035f})), HS({0.09f, 0.085f, 0.08f}), lk.hair, P_HAIR, rot);
-    Ellipsoid(W(HP({0, 0.835f, 0.06f})), HS({0.07f, 0.03f, 0.04f}), lk.hair, P_HAIR, rot);
+    Ellipsoid(Hd(0, 0.798f, 0.068f), {0.052f, 0.013f, 0.018f}, skin, P_SKIN, headRot);           // brow ridge
+    Ellipsoid(Hd(0, 0.774f, 0.085f), {0.0082f, 0.025f, 0.011f}, skin, P_SKIN, Rx(-0.35f));       // nose bridge
+    Ellipsoid(Hd(0, 0.752f, 0.095f), {0.0102f, 0.0098f, 0.0105f}, skin, P_SKIN, headRot);       // nose tip
+    Ellipsoid(Hd(0, 0.736f, 0.088f), {0.008f, 0.006f, 0.008f}, skin, P_SKIN, headRot);          // under the nose
+    Ellipsoid(Hd(0, 0.7205f, 0.087f), {0.0195f, 0.0052f, 0.0085f}, lips, P_SKIN, headRot);      // upper lip
+    Ellipsoid(Hd(0, 0.7155f, 0.0885f), {0.0165f, 0.0012f, 0.0042f}, Mix(lips, dark, 0.55f), P_SKIN, headRot);
+    Ellipsoid(Hd(0, 0.7095f, 0.0855f), {0.0175f, 0.0062f, 0.0085f}, lips, P_SKIN, headRot);     // lower lip
+    Ellipsoid(Hd(0, 0.688f, 0.056f), {0.024f, 0.02f, 0.024f}, skin, P_SKIN, headRot);           // chin
+    // hair: cap, back, fringe
+    Ellipsoid(Hd(0, 0.828f, -0.014f), {0.083f, 0.076f, 0.103f}, lk.hair, P_HAIR, headRot);
+    Ellipsoid(Hd(0, 0.79f, -0.045f), {0.08f, 0.076f, 0.07f}, lk.hair, P_HAIR, headRot);
+    Ellipsoid(Hd(0.004f, 0.846f, 0.045f), {0.078f, 0.02f, 0.052f}, lk.hair, P_HAIR, Rx(0.5f));     // fringe
+    Ellipsoid(Hd(-0.025f, 0.87f, 0.012f), {0.058f, 0.024f, 0.08f}, lk.hair, P_HAIR, MatrixMultiply(MatrixRotateZ(0.2f), headRot));   // side part
 }
 
 struct RemoteView { int id; Pose pose; Look look; bool dead, finished; int checkpoint, deaths; float time; std::string name; };
