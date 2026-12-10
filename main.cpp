@@ -583,6 +583,17 @@ static void UpdateEffects(float dt) {
         particles.push_back({at, {Rand(-0.6f, 0.6f), Rand(1, 3), Rand(-0.6f, 0.6f)}, life, life, Rand(0.05f, 0.11f), -5.5f, c, true});
     }
     emberAcc = fminf(emberAcc, 1);
+    // golden sparkles rising from the finish platform
+    static float sparkAcc = 0;
+    sparkAcc += dt * 14;
+    while (sparkAcc >= 1) {
+        sparkAcc -= 1;
+        for (auto& p : plats) {
+            if (p.kind != GOAL || Vector3Distance(p.pos, pl.pos) > 90 || particles.size() >= 650) continue;
+            Vector3 at = {p.pos.x + Rand(-p.size.x, p.size.x) * 0.45f, p.pos.y + p.size.y * 0.5f + 0.1f, p.pos.z + Rand(-p.size.z, p.size.z) * 0.45f};
+            particles.push_back({at, {Rand(-0.3f, 0.3f), Rand(1.5f, 3.0f), Rand(-0.3f, 0.3f)}, 2.5f, 2.5f, Rand(0.03f, 0.06f), -1.0f, {255, 205, 90, 255}, true});
+        }
+    }
     for (auto& p : particles) {
         p.vel.y -= p.gravity * dt;
         p.vel = Vector3Scale(p.vel, 1.0f - 1.5f * dt);
@@ -1769,6 +1780,9 @@ static void DrawScene(bool withCharacter) {
             Box({p.pos.x + 3.2f, top + 2, p.pos.z}, {0.4f, 4, 0.4f}, {235, 235, 235, 255}, 0, P_METAL);
             for (int k = 0; k < 8; k++)
                 Box({p.pos.x - 2.8f + k * 0.8f, top + 4, p.pos.z}, {0.8f, 0.5f, 0.3f}, k % 2 ? Color{24, 24, 26, 255} : Color{240, 240, 240, 255}, 0, P_PLASTIC);
+            float glow = 0.75f + 0.25f * sinf(worldTime * 3);
+            Box({p.pos.x, top + 3.7f, p.pos.z}, {6.4f, 0.07f, 0.34f}, {(unsigned char)(255 * glow), (unsigned char)(190 * glow), 60, 255}, 0, P_GLOW);
+            Box({p.pos.x, top + 0.03f, p.pos.z}, {6.0f, 0.04f, 0.3f}, {(unsigned char)(255 * glow), (unsigned char)(190 * glow), 60, 255}, 0, P_GLOW);   // finish line
         }
     }
 
