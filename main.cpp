@@ -2579,8 +2579,15 @@ int main(int argc, char** argv) {
             static float lastStep = 0;
             float speed = Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z});
             float st = sinf(pl.walk);
-            if (pl.grounded && pl.dead <= 0 && speed > 1.0f && ((st >= 0) != (lastStep >= 0)))
-                sfx::Play(sfx::STEP, 0.25f + 0.35f * fminf(speed / WALK, 1.0f), Rand(0.85f, 1.15f));
+            if (pl.grounded && pl.dead <= 0 && speed > 1.0f && ((st >= 0) != (lastStep >= 0))) {
+                float vol = 0.25f + 0.35f * fminf(speed / WALK, 1.0f), pitch = Rand(0.85f, 1.15f);
+                int pat = pl.groundSrc == 0 && pl.groundIdx >= 0 && pl.groundIdx < (int)plats.size() ? plats[pl.groundIdx].pat : P_WOOD;
+                if (pat == P_MOSSY) { vol *= 0.7f; pitch *= 0.75f; }          // grass: soft and low
+                else if (pat == P_METAL || pat == P_GOLD) pitch *= 1.7f;     // metal: bright
+                else if (pat == P_WOOD) pitch *= 1.25f;                      // wood and crates
+                else if (pat == P_RUBBER) { vol *= 0.8f; pitch *= 0.9f; }   // conveyor belt
+                sfx::Play(sfx::STEP, vol, pitch);
+            }
             lastStep = st;
             float above = pl.pos.y + 11.5f;
             sfx::UpdateAmbience(Clamp(1.0f - above / 40.0f, 0.2f, 1.0f) * 0.5f, 0.1f + Clamp(above / 25.0f, 0.0f, 1.0f) * 0.18f);
