@@ -22,6 +22,8 @@ push crates, ride conveyor belts and race your friends to the golden finish.
 - Physically based lighting, soft sun shadows, ambient occlusion, bloom, sun rays and
   procedural materials
 - Graphics quality setting (Low, Medium, High) in the Esc menu for slower computers
+- Synthesized sound: footsteps, jumps, landings, the bounce pad, deaths, lava splashes,
+  checkpoint chimes, a finish fanfare, and rumbling lava and wind
 - Multiplayer for up to 12 players, a list of games on your network, server names and an
   admin panel for the host
 - Optional internet hosting (UPnP / NAT-PMP port mapping) and Discord status with Join
@@ -96,6 +98,7 @@ x86_64-w64-mingw32-g++ -std=c++17 -O2 main.cpp platform_win.cpp -o SkyObby.exe -
 |---|---|
 | `main.cpp` | The game: level, physics, character, rendering, menu |
 | `body_mesh.h` | The player's body mesh |
+| `sound.h` | Sound effects and ambience, synthesized at startup |
 | `net.h` | Multiplayer: server, client, game list, admin commands |
 | `portmap.h` | Opens a router port for internet play (UPnP / NAT-PMP) |
 | `discord.h` | Discord status and Join, through Discord's local connection |

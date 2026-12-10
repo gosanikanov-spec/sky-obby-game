@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc="Multiplayer 3D obstacle course"
 arch=('x86_64')
 license=('LicenseRef-proprietary')
-depends=('libx11' 'libxrandr' 'libxinerama' 'libxcursor' 'libxi' 'libgl' 'ttf-dejavu')
+depends=('libx11' 'libxrandr' 'libxinerama' 'libxcursor' 'libxi' 'libgl' 'alsa-lib' 'ttf-dejavu')
 makedepends=('gcc' 'make')
 source=('raylib-6.2.tar.gz::https://github.com/raysan5/raylib/archive/refs/tags/6.2.tar.gz'
         'skyobby.desktop' 'skyobby.png')

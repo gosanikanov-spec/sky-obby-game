@@ -18,6 +18,7 @@
 #include "portmap.h"
 #include "discord.h"
 #include "body_mesh.h"
+#include "sound.h"
 #include <csignal>
 #include <vector>
 #include <cmath>
@@ -37,7 +38,7 @@ struct Settings {
     bool ao = true, bloom = true, rays = true, film = true, aa = true;
     bool vsync = true, fullscreen = false, showFps = false;
     int fpsCap = 3;
-    float fov = 65, sens = 1.0f;
+    float fov = 65, sens = 1.0f, volume = 0.8f;
     bool internet = false, discordOn = true;
     std::string name, lastJoin, serverName, discordAppId;
 };
@@ -293,10 +294,12 @@ static void Die() {
     pl.dead = RESPAWN_TIME;
     pl.deaths++;
     SpawnDebris(pl.pos, pl.facing, pl.vel, MyLook());
+    sfx::Play(sfx::DEATH, 0.8f, Rand(0.92f, 1.08f));
     if (pl.pos.y < KILL_Y + 0.5f) {   // fell into the lava: a glowing splash where it lands
         Vector3 at = {pl.pos.x + pl.vel.x * 0.15f, -11.4f, pl.pos.z + pl.vel.z * 0.15f};
         Burst(at, 45, {255, 120, 30, 255}, 5, 11, 0.12f, 1.4f, 22, true);
         Burst(at, 25, {255, 200, 90, 255}, 2.5f, 16, 0.08f, 1.0f, 26, true);
+        sfx::Play(sfx::SPLASH, 0.9f, Rand(0.9f, 1.1f));
     }
 }
 
@@ -467,6 +470,7 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
         pl.jumpBuf = 0;
         pl.coyote = 0;
         Burst(Vector3Subtract(pl.pos, {0, pl.half.y, 0}), 6, {200, 196, 190, 255}, 2.5f, 1.5f, 0.05f, 0.35f, 0);
+        sfx::Play(sfx::JUMP, 0.55f, Rand(0.94f, 1.06f));
     }
 
     std::vector<Hit> hits;
@@ -486,6 +490,7 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
                 float impact = s.vel.y - pl.vel.y;
                 pl.vel.y = s.vel.y + fmaxf(impact * 0.8f, BOUNCE_LAUNCH);
                 Burst(Vector3Subtract(pl.pos, {0, pl.half.y, 0}), 16, {255, 120, 220, 255}, 5, 6, 0.045f, 0.6f, 20, true);
+                sfx::Play(sfx::BOUNCE, 0.8f, Rand(0.95f, 1.05f));
                 continue;
             }
             pl.grounded = true;
@@ -511,8 +516,12 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
             }
         }
     }
-    if (pl.grounded && !wasGrounded && fallSpeed > 20)
-        Burst(Vector3Subtract(pl.pos, {0, pl.half.y, 0}), 10, {200, 196, 190, 255}, 3.5f, 1.5f, 0.06f, 0.45f, 0);
+    if (pl.grounded && !wasGrounded) {
+        if (fallSpeed > 20) {
+            Burst(Vector3Subtract(pl.pos, {0, pl.half.y, 0}), 10, {200, 196, 190, 255}, 3.5f, 1.5f, 0.06f, 0.45f, 0);
+            sfx::Play(sfx::LAND, Clamp((fallSpeed - 12) / 40, 0.35f, 1.0f), Rand(0.9f, 1.1f));
+        } else if (fallSpeed > 6) sfx::Play(sfx::STEP, 0.7f, Rand(0.75f, 0.9f));
+    }
 
     if (pl.grounded) pl.coyote = 0.08f; else pl.coyote -= DT;
     pl.jumpBuf -= DT;
@@ -523,10 +532,12 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
             pl.checkpoint = g.cp;
             pl.spawn = SpawnOn(g);
             Toast("Checkpoint!");
+            sfx::Play(sfx::CHECKPOINT, 0.7f);
             Burst(SpawnOn(g), 40, {90, 255, 140, 255}, 5, 10, 0.045f, 1.0f, 18, true);
         }
         if (g.kind == GOAL && !pl.finished) {
             pl.finished = true;
+            sfx::Play(sfx::GOAL, 0.8f);
             Color cs[] = {{255, 210, 60, 255}, {255, 90, 120, 255}, {90, 200, 255, 255}, {140, 255, 120, 255}};
             for (auto c : cs) Burst(Vector3Add(pl.pos, {0, 1, 0}), 30, c, 7, 14, 0.05f, 1.8f, 16, true);
         }
@@ -1776,7 +1787,7 @@ static std::string ConfigPath() {
 static void SaveSettings() {
     FILE* f = fopen(ConfigPath().c_str(), "w");
     if (!f) return;
-    fprintf(f, "quality=%d\n", cfg.quality);
+    fprintf(f, "quality=%d\nvolume=%g\n", cfg.quality, cfg.volume);
     fprintf(f, "renderScale=%g\nshadows=%d\nao=%d\nbloom=%d\nrays=%d\nfilm=%d\naa=%d\nvsync=%d\nfullscreen=%d\n"
                "showFps=%d\nfpsCap=%d\nfov=%g\nsens=%g\ninternet=%d\nname=%s\nlastJoin=%s\nserverName=%s\ndiscordOn=%d\ndiscordAppId=%s\n",
             cfg.renderScale, cfg.shadows, cfg.ao, cfg.bloom, cfg.rays, cfg.film, cfg.aa, cfg.vsync, cfg.fullscreen,
@@ -1798,6 +1809,7 @@ static void LoadSettings() {
         int i = atoi(v.c_str());
         float x = (float)atof(v.c_str());
         if (k == "quality") cfg.quality = std::clamp(i, 0, 2);
+        else if (k == "volume") cfg.volume = Clamp(x, 0.0f, 1.0f);
         else if (k == "renderScale") cfg.renderScale = Clamp(x, 0.5f, 1.0f);
         else if (k == "shadows") cfg.shadows = std::clamp(i, 0, 2);
         else if (k == "ao") cfg.ao = i;
@@ -2107,6 +2119,8 @@ int main(int argc, char** argv) {
 
     SetConfigFlags((cfg.vsync ? FLAG_VSYNC_HINT : 0) | FLAG_WINDOW_RESIZABLE);
     InitWindow(1280, 720, "Sky Obby");
+    sfx::Init();
+    SetMasterVolume(cfg.volume);
     SetExitKey(KEY_NULL);
     SetTargetFPS(FPS_CAPS[cfg.fpsCap]);
     if (cfg.fullscreen) ToggleBorderlessWindowed();
@@ -2336,6 +2350,16 @@ int main(int argc, char** argv) {
         }
         if (pl.dead > 0) { pl.dead -= frame; if (pl.dead <= 0) Respawn(); }
         UpdateEffects(frame);
+        {   // footsteps on each footfall, ambience by height above the lava
+            static float lastStep = 0;
+            float speed = Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z});
+            float st = sinf(pl.walk);
+            if (pl.grounded && pl.dead <= 0 && speed > 1.0f && ((st >= 0) != (lastStep >= 0)))
+                sfx::Play(sfx::STEP, 0.25f + 0.35f * fminf(speed / WALK, 1.0f), Rand(0.85f, 1.15f));
+            lastStep = st;
+            float above = pl.pos.y + 11.5f;
+            sfx::UpdateAmbience(Clamp(1.0f - above / 40.0f, 0.2f, 1.0f) * 0.5f, 0.1f + Clamp(above / 25.0f, 0.0f, 1.0f) * 0.18f);
+        }
         if (!pl.finished) pl.time += frame;
         toastTimer -= frame;
         if (pl.tumble > 0) { pl.tumble -= frame; pl.tumbleAngle += 13 * frame; } else pl.tumbleAngle = 0;
@@ -2368,7 +2392,10 @@ int main(int argc, char** argv) {
                 v.deaths = s.deaths;
                 v.time = s.time;
                 v.name = client->remotes[id].name;
-                if (v.dead && !wasDead[id]) SpawnDebris(v.pose.pos, v.pose.facing, {0, 0, 0}, v.look);
+                if (v.dead && !wasDead[id]) {
+                    SpawnDebris(v.pose.pos, v.pose.facing, {0, 0, 0}, v.look);
+                    sfx::Play(sfx::DEATH, 0.7f / (1 + Vector3Distance(v.pose.pos, pl.pos) * 0.08f), Rand(0.92f, 1.08f));
+                }
                 wasDead[id] = v.dead;
                 remoteViews.push_back(v);
             }
@@ -2644,7 +2671,7 @@ int main(int argc, char** argv) {
             if (ui.Button({bx2, nb, 170, 44}, "Restart run")) { FullReset(); menuOpen = false; }
             if (ui.Button({bx2, Y + H - 64, 170, 44}, "Quit game")) quit = true;
 
-            float cx = X + 220, cy = Y + 76, cw = W - 244, rh2 = 31;
+            float cx = X + 220, cy = Y + 76, cw = W - 244, rh2 = 29;
             DrawRectangleRounded({cx - 10, Y + 70, cw + 20, H - 90}, 0.04f, 8, Fade(WHITE, 0.04f));
             if (menuPage == 0) {
                 float row = cy;
@@ -2660,6 +2687,7 @@ int main(int argc, char** argv) {
                 ui.Toggle(R(), "Anti-aliasing", cfg.aa);
                 ui.Slider(R(), "Field of view", cfg.fov, 50, 100, TextFormat("%d", (int)roundf(cfg.fov)), 2);
                 ui.Slider(R(), "Mouse sensitivity", cfg.sens, 0.2f, 3.0f, TextFormat("%.1fx", cfg.sens), 3);
+                if (ui.Slider(R(), "Volume", cfg.volume, 0.0f, 1.0f, TextFormat("%d%%", (int)roundf(cfg.volume * 100)), 4)) SetMasterVolume(cfg.volume);
                 if (ui.Choice(R(), "Max FPS", cfg.fpsCap, FPS_NAMES, 5)) SetTargetFPS(FPS_CAPS[cfg.fpsCap]);
                 if (ui.Toggle(R(), "VSync", cfg.vsync)) { if (cfg.vsync) SetWindowState(FLAG_VSYNC_HINT); else ClearWindowState(FLAG_VSYNC_HINT); }
                 if (ui.Toggle(R(), "Fullscreen", cfg.fullscreen)) ToggleBorderlessWindowed();
@@ -2836,6 +2864,7 @@ int main(int argc, char** argv) {
     UnloadModel(cube);
     UnloadModel(sphere);
     UnloadModel(tube);
+    if (sfx::ready) CloseAudioDevice();
     CloseWindow();
     return 0;
 }
