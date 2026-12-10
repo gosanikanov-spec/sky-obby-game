@@ -293,6 +293,11 @@ static void Die() {
     pl.dead = RESPAWN_TIME;
     pl.deaths++;
     SpawnDebris(pl.pos, pl.facing, pl.vel, MyLook());
+    if (pl.pos.y < KILL_Y + 0.5f) {   // fell into the lava: a glowing splash where it lands
+        Vector3 at = {pl.pos.x + pl.vel.x * 0.15f, -11.4f, pl.pos.z + pl.vel.z * 0.15f};
+        Burst(at, 45, {255, 120, 30, 255}, 5, 11, 0.12f, 1.4f, 22, true);
+        Burst(at, 25, {255, 200, 90, 255}, 2.5f, 16, 0.08f, 1.0f, 26, true);
+    }
 }
 
 static void FullReset() {
@@ -1033,10 +1038,28 @@ uniform vec2 res;
 uniform int aoOn;
 uniform int film;
 uniform float bloomAmt;
+uniform mat4 invVP;
+uniform vec3 camPos;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
 void main() {
-    vec3 c = texture(texture0, uv).rgb;
+    // heat shimmer: the air above the lava bends what is seen through it
+    vec2 suv = uv;
+    float d = texture(depthTex, uv).r;
+    vec4 wp = invVP * vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
+    wp.xyz /= wp.w;
+    float dist = length(wp.xyz - camPos);
+    float heat = smoothstep(-6.0, -11.0, wp.y) * smoothstep(4.0, 15.0, dist) * (1.0 - smoothstep(150.0, 400.0, dist));
+    if (d >= 0.99999) heat = 0.0;
+    if (heat > 0.0) {
+        vec2 q = uv * res / 9.0 + vec2(0.0, time * 2.2);
+        suv += (vec2(vnoise(q), vnoise(q + 17.0)) - 0.5) * 0.0045 * heat;
+    }
+    vec3 c = texture(texture0, suv).rgb;
     if (aoOn == 1) {
         float ao = 0.0;
         for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) ao += texture(aoTex, uv + vec2(x, y) * aoTexel * 1.5).r;
@@ -1434,7 +1457,8 @@ static void LoadBody() {
         // clothing regions, stored as smooth fields; the shader draws each border where its field crosses 0.5
         auto F = [](float d, float k) { return (unsigned char)(Clamp(0.5f + d * k, 0, 1) * 255); };
         float r = sqrtf(v.x * v.x + (v.z + 0.01f) * (v.z + 0.01f));
-        float collar = fmaxf(r - (0.075f + 0.3f * fmaxf(v.z - 0.03f, 0.0f)), 1.43f - v.y);   // round neckline, a little lower in front
+        float collarY = 1.43f + 0.04f * Smooth(0.0f, -0.05f, v.z);   // the collar sits higher at the back
+        float collar = fmaxf(r - (0.075f + 0.3f * fmaxf(v.z - 0.03f, 0.0f)), collarY - v.y);   // round neckline, a little lower in front
         collar = fminf(collar, 1.49f - v.y);
         float shirt = arm ? v.y - 1.21f : fminf(v.y - 1.0f, collar);
         float pants = arm ? -1.0f : 1.0f - v.y;
@@ -1445,7 +1469,7 @@ static void LoadBody() {
         c[0] = F(shirt, 12); c[1] = F(pants, 12); c[2] = F(shoe, 5); c[3] = F(hair, 25);
         // clothes and hair sit slightly off the skin
         float puff = 0.006f * Smooth(-0.01f, 0.01f, shirt) + 0.005f * Smooth(-0.01f, 0.01f, pants) + 0.006f * Smooth(-0.02f, 0.0f, shoe)
-                   + 0.008f * Smooth(-0.005f, 0.02f, hair);
+                   + Smooth(-0.004f, 0.035f, hair) * (0.016f + 0.012f * (Fbm3(Vector3Scale(v, 38.0f), 3, 5) - 0.5f));   // hair volume, in clumps
         body.rest[i] = BodyLocal(Vector3Add(v, Vector3Scale(nn, puff)));
     }
     UploadMesh(&body.mesh, true);
@@ -2131,6 +2155,7 @@ int main(int argc, char** argv) {
     int lCTime = GetShaderLocation(comp, "time"), lRes = GetShaderLocation(comp, "res");
     int lAoOn = GetShaderLocation(comp, "aoOn"), lFilm = GetShaderLocation(comp, "film"), lBloomAmt = GetShaderLocation(comp, "bloomAmt");
     int lRcp = GetShaderLocation(fxaa, "rcp");
+    int lInvVP = GetShaderLocation(comp, "invVP"), lCamPos = GetShaderLocation(comp, "camPos");
 
     ShadowMap shadow;
     int shadowSetting = -1;
@@ -2500,6 +2525,12 @@ int main(int argc, char** argv) {
         SetShaderValue(comp, lAoOn, &aoOn, SHADER_UNIFORM_INT);
         SetShaderValue(comp, lFilm, &filmOn, SHADER_UNIFORM_INT);
         SetShaderValue(comp, lBloomAmt, &bloomAmt, SHADER_UNIFORM_FLOAT);
+        {
+            Matrix view = MatrixLookAt(cam.position, cam.target, cam.up);
+            Matrix proj = MatrixPerspective(cam.fovy * DEG2RAD, (double)rw / rh, 0.1, 1500.0);
+            SetShaderValueMatrix(comp, lInvVP, MatrixInvert(MatrixMultiply(view, proj)));
+            SetShaderValue(comp, lCamPos, &cam.position, SHADER_UNIFORM_VEC3);
+        }
         Blit(scene.rt.texture, ldr);
         EndShaderMode();
         EndTextureMode();
