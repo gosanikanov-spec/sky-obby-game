@@ -1374,16 +1374,6 @@ static void Capsule(Vector3 a, Vector3 b, float ra, float rb, Color c, int patte
     DrawPart(tube, m, {ra, len, ra}, c, pattern, 0, rb / ra);
 }
 
-static Matrix Basis(Vector3 X, Vector3 Y, Vector3 Z) {
-    Matrix m = MatrixIdentity();
-    m.m0 = X.x; m.m1 = X.y; m.m2 = X.z;
-    m.m4 = Y.x; m.m5 = Y.y; m.m6 = Y.z;
-    m.m8 = Z.x; m.m9 = Z.y; m.m10 = Z.z;
-    return m;
-}
-
-static Vector3 Swing(float a, float splay = 0) { return Vector3Normalize({splay, -cosf(a), sinf(a)}); }
-
 static Color Mix(Color a, Color b, float t) {
     return {(unsigned char)(a.r + (b.r - a.r) * t), (unsigned char)(a.g + (b.g - a.g) * t), (unsigned char)(a.b + (b.b - a.b) * t), 255};
 }
@@ -1773,11 +1763,9 @@ static net::PlayerState MyState() {
     return s;
 }
 
-
 // =====================================================================
 //                              SETTINGS
 // =====================================================================
-
 
 static std::string ConfigPath() {
     std::string dir = SettingsDir();
