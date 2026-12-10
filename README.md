@@ -12,6 +12,12 @@ push crates, ride conveyor belts and race your friends to the golden finish.
   sweeper, a wrecking-ball bridge, a bounce pad with falling tiles, a crate wall and a
   backwards conveyor belt
 - Snappy obby-style movement, flings, and a character that falls apart when you die
+- A realistic human player model, bent at its joints every frame to walk, run, jump and
+  tumble, with procedural skin, T-shirt, jeans, sneakers, hair and a face
+- A molten lava sea with drifting cooled plates and glowing cracks, embers rising from it,
+  glowing smoke over it and its orange light on everything above
+- Craggy rock spires and floating islands, swaying grass, weathered stone, and a sky with
+  drifting clouds
 - Physically based lighting, soft sun shadows, ambient occlusion, bloom, sun rays and
   procedural materials
 - Multiplayer for up to 12 players, a list of games on your network, server names and an
@@ -87,6 +93,7 @@ x86_64-w64-mingw32-g++ -std=c++17 -O2 main.cpp platform_win.cpp -o SkyObby.exe -
 | File | What it does |
 |---|---|
 | `main.cpp` | The game: level, physics, character, rendering, menu |
+| `body_mesh.h` | The player's body mesh |
 | `net.h` | Multiplayer: server, client, game list, admin commands |
 | `portmap.h` | Opens a router port for internet play (UPnP / NAT-PMP) |
 | `discord.h` | Discord status and Join, through Discord's local connection |

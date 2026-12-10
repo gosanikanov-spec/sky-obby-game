@@ -44,7 +44,7 @@ static const float SHADOW_HALF = 36.0f;
 enum Kind { NORMAL, BOUNCE, FALLING, CONVEYOR, CHECKPOINT, GOAL, WALL, KILL };
 enum Pattern {
     P_CONCRETE = 0, P_LAVA = 1, P_NEON = 2, P_SKY = 3, P_CLOUD = 4, P_PLASTIC = 5, P_SKIN = 6, P_FABRIC = 7,
-    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18
+    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19
 };
 
 struct Platform {
@@ -503,6 +503,18 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
 }
 
 static void UpdateEffects(float dt) {
+    // embers drifting up from the lava around the player
+    static float emberAcc = 0;
+    emberAcc += dt * 45;
+    while (emberAcc >= 1 && particles.size() < 600) {
+        emberAcc -= 1;
+        float a = Rand(0, 2 * PI), r = sqrtf(Rand(0, 1)) * 34;
+        Vector3 at = {pl.pos.x + cosf(a) * r, Rand(-11.5f, -6.0f), pl.pos.z + sinf(a) * r + 8};
+        float life = Rand(4, 8);
+        Color c = GetRandomValue(0, 3) ? Color{255, 110, 30, 255} : Color{255, 170, 60, 255};
+        particles.push_back({at, {Rand(-0.6f, 0.6f), Rand(1, 3), Rand(-0.6f, 0.6f)}, life, life, Rand(0.05f, 0.11f), -5.5f, c, true});
+    }
+    emberAcc = fminf(emberAcc, 1);
     for (auto& p : particles) {
         p.vel.y -= p.gravity * dt;
         p.vel = Vector3Scale(p.vel, 1.0f - 1.5f * dt);
@@ -547,6 +559,8 @@ uniform mat4 mvp;
 uniform mat4 matModel;
 uniform mat4 matNormal;
 uniform float taper;
+uniform int pattern;
+uniform float time;
 out vec4 vcol;
 out vec3 fragPos;
 out vec3 fragNormal;
@@ -556,6 +570,13 @@ void main() {
     vec3 p = vertexPosition;
     vec3 n = vertexNormal;
     if (taper != 1.0) { p.xz *= mix(1.0, taper, p.y + 0.5); n = normalize(vec3(n.x, 1.0 - taper, n.z)); }
+    if (pattern == 19) {   // grass blades sway in gusts of wind, more at the tip
+        vec3 w = vec3(matModel * vec4(p, 1.0));
+        float gust = sin(time * 1.3 + w.x * 0.35 + w.z * 0.25) * 0.5 + 0.5;
+        float k = vertexColor.a * vertexColor.a;
+        p.x += (sin(time * 2.7 + w.x * 1.7 + w.z * 1.3) * 0.025 + gust * 0.05) * k;
+        p.z += sin(time * 2.1 + w.z * 1.9) * 0.02 * k;
+    }
     fragPos = vec3(matModel * vec4(p, 1.0));
     fragNormal = normalize(vec3(matNormal * vec4(n, 0.0)));
     localPos = p;
@@ -694,10 +715,20 @@ void main() {
 
     vec3 albedo = base, emit = vec3(0.0);
     float rough = 0.6, metal = 0.0, sss = 0.0, bump = 0.0, h = 0.0;
-    if (pattern == 0) {
-        float f = fbm(lp * 2.5), g = fbm(lp * 14.0);
-        albedo = base * (0.7 + 0.4 * f) * (0.9 + 0.15 * g);
-        rough = 0.85; h = g * 0.6 + f * 0.4; bump = 0.006;
+    if (pattern == 0) {   // weathered stone: worn edges, cracks, rain streaks, moss on top
+        float f = fbm(lp * 2.5), g = fbm(lp * 14.0), k = fbm(lp * 45.0);
+        vec3 dd = objSize * 0.5 - abs(lp);
+        float edge = dd.x + dd.y + dd.z - min(dd.x, min(dd.y, dd.z)) - max(dd.x, max(dd.y, dd.z));   // distance to the nearest edge
+        float wear = 1.0 - smoothstep(0.0, 0.1, edge + (f - 0.5) * 0.12);
+        float crack = (1.0 - smoothstep(0.0, 0.012, abs(fbm(lp * vec3(2.5, 6.0, 2.5)) - 0.5))) * smoothstep(0.45, 0.6, fbm(lp * 0.8));
+        float top = smoothstep(0.6, 0.9, gn.y);
+        float streak = fbm(vec3(lp.x * 7.0, lp.y * 0.7, lp.z * 7.0));
+        albedo = base * (0.6 + 0.45 * f) * (0.86 + 0.22 * g) * (0.94 + 0.12 * k);
+        albedo *= mix(1.0, 0.72 + 0.35 * streak, 1.0 - top);
+        albedo = mix(albedo, albedo * 1.15, wear * 0.4) * (1.0 - crack * 0.3) * 0.8;
+        float mossAmt = top * smoothstep(0.52, 0.68, fbm(lp * 1.4 + 2.0)) * (1.0 - wear * 0.6);
+        albedo = mix(albedo, vec3(0.12, 0.19, 0.05) * (0.6 + 0.8 * k), mossAmt);
+        rough = 0.86; h = g * 0.5 + f * 0.3 + k * 0.2 - crack * 0.8 - wear * 0.3; bump = 0.008;
     } else if (pattern == 13) {   // grass on a slab of soil and rock
         float f = fbm(lp * 2.5), g = fbm(lp * 14.0);
         vec3 rock = vec3(0.2, 0.19, 0.18) * (0.6 + 0.6 * f) * (0.85 + 0.3 * g);
@@ -803,6 +834,12 @@ void main() {
         rough = skin * 0.5 + (shirt + pants) * 0.9 + shoe * mix(0.55, 0.9, sole) + hair * 0.45;
         sss = skin; h = skin * pore + (shirt + pants) * fine + hair * strand + shoe * fine;
         bump = skin * 0.0005 + (shirt + pants) * 0.0003 + hair * 0.0007 + shoe * 0.0002;
+    } else if (pattern == 19) {   // grass blade: dark at the root, light and slightly dry at the tip
+        float tip = vcol.a, tint = vcol.g;
+        float dry = smoothstep(0.45, 0.72, fbm(vec3(fragPos.xz * 0.35, 1.0)));
+        albedo = base * mix(vec3(0.35, 0.5, 0.3), vec3(1.15, 1.1, 0.75), tip) * (0.65 + 0.7 * tint);
+        albedo = mix(albedo, albedo * vec3(1.35, 1.15, 0.55), dry * tip);
+        rough = 0.55; sss = 0.7;
     } else if (pattern == 2) {
         emit = base * 5.0 * (0.85 + 0.15 * sin(time * 5.0)); albedo = base * 0.2; rough = 0.3;
     } else if (pattern == 16) {
@@ -1120,7 +1157,7 @@ static float Ridged3(Vector3 p, int oct, int seed) {
 }
 
 // island = true: a flat top and a rough cone hanging below it, for the rock under a platform.
-static Mesh MakeRock(int seed, bool island) {
+static Mesh MakeRock(int seed, bool island, int levels) {
     std::vector<Vector3> v;
     std::vector<unsigned short> tri;
     const float t = (1 + sqrtf(5.0f)) / 2;
@@ -1130,7 +1167,7 @@ static Mesh MakeRock(int seed, bool island) {
     unsigned short f[60] = {0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
                             3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1};
     tri.assign(f, f + 60);
-    for (int level = 0; level < 5; level++) {
+    for (int level = 0; level < levels; level++) {
         std::vector<unsigned short> next;
         std::map<std::pair<int, int>, unsigned short> mid;
         auto Mid = [&](int a, int b) {
@@ -1185,8 +1222,48 @@ static Mesh MakeRock(int seed, bool island) {
     return m;
 }
 
+// A patch of grass blades over an sx by sz top, leaving a square hole of half-size hole in the middle.
+static Mesh MakeGrass(float sx, float sz, float hole) {
+    int blades = std::min(20000, (int)(sx * sz * 170));
+    std::vector<float> vtx, nrm;
+    std::vector<unsigned char> col;
+    std::vector<unsigned short> idx;
+    for (int i = 0; i < blades; i++) {
+        float x = Rand(-sx / 2 + 0.04f, sx / 2 - 0.04f), z = Rand(-sz / 2 + 0.04f, sz / 2 - 0.04f);
+        if (fabsf(x) < hole && fabsf(z) < hole) continue;
+        float yaw = Rand(0, 2 * PI), w = Rand(0.022f, 0.04f), h = Rand(0.06f, 0.2f), lean = Rand(0.1f, 0.45f) * h, ld = Rand(0, 2 * PI);
+        float cx = cosf(yaw) * w * 0.5f, cz = sinf(yaw) * w * 0.5f;
+        float px[3] = {x - cx, x + cx, x + cosf(ld) * lean}, py[3] = {0, 0, h}, pz[3] = {z - cz, z + cz, z + sinf(ld) * lean};
+        unsigned char tint = (unsigned char)GetRandomValue(0, 255);
+        int base = (int)vtx.size() / 3;
+        for (int k = 0; k < 3; k++) {
+            vtx.insert(vtx.end(), {px[k], py[k], pz[k]});
+            Vector3 n = Vector3Normalize({cosf(ld) * 0.3f, 1.0f, sinf(ld) * 0.3f});
+            nrm.insert(nrm.end(), {n.x, n.y, n.z});
+            col.insert(col.end(), {0, tint, 0, (unsigned char)(k == 2 ? 255 : 0)});
+        }
+        idx.insert(idx.end(), {(unsigned short)base, (unsigned short)(base + 1), (unsigned short)(base + 2)});
+    }
+    Mesh m = {};
+    m.vertexCount = (int)vtx.size() / 3;
+    m.triangleCount = (int)idx.size() / 3;
+    m.vertices = (float*)MemAlloc(vtx.size() * sizeof(float));
+    m.normals = (float*)MemAlloc(nrm.size() * sizeof(float));
+    m.colors = (unsigned char*)MemAlloc(col.size());
+    m.indices = (unsigned short*)MemAlloc(idx.size() * sizeof(unsigned short));
+    memcpy(m.vertices, vtx.data(), vtx.size() * sizeof(float));
+    memcpy(m.normals, nrm.data(), nrm.size() * sizeof(float));
+    memcpy(m.colors, col.data(), col.size());
+    memcpy(m.indices, idx.data(), idx.size() * sizeof(unsigned short));
+    UploadMesh(&m, false);
+    return m;
+}
+
+struct GrassPatch { Model model; Vector3 pos; Color color; };
+static std::vector<GrassPatch> grassPatches;
+
 struct RockInst { Vector3 pos, scale; float yaw; int model; Color color; };
-static Model rockModels[4];   // 0-2 boulders and spires, 3 island underside
+static Model rockModels[6];   // 0-2 spires (fine), 3 island underside, 4-5 boulders (coarser)
 static std::vector<RockInst> scenery;
 
 static void SetPassShader() {
@@ -1195,6 +1272,7 @@ static void SetPassShader() {
     sphere.materials[0].shader = s;
     tube.materials[0].shader = s;
     for (auto& r : rockModels) if (r.meshCount) r.materials[0].shader = s;
+    for (auto& g : grassPatches) g.model.materials[0].shader = lit;
 }
 
 static void DrawPart(Model& mdl, Matrix m, Vector3 size, Color c, int pattern, int isBox, float taper = 1.0f) {
@@ -1441,6 +1519,7 @@ static std::vector<RemoteView> remoteViews;
 static void DrawScene(bool withCharacter) {
     Box({0, -12, 100}, {800, 1, 800}, WHITE, 0, P_LAVA);
     for (auto& r : scenery) {
+        if (depthPass && (fabsf(r.pos.x - pl.pos.x) > 90 + r.scale.x || fabsf(r.pos.z - pl.pos.z) > 90 + r.scale.z)) continue;   // too far to reach the shadow map
         Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(r.scale.x, r.scale.y, r.scale.z), MatrixRotateY(r.yaw)), MatrixTranslate(r.pos.x, r.pos.y, r.pos.z));
         DrawPart(rockModels[r.model], m, r.scale, r.color, P_CLIFF, 0);
     }
@@ -1471,6 +1550,11 @@ static void DrawScene(bool withCharacter) {
         }
     }
 
+    if (!depthPass) {
+        rlDisableBackfaceCulling();
+        for (auto& g : grassPatches) DrawPart(g.model, MatrixTranslate(g.pos.x, g.pos.y, g.pos.z), {1, 1, 1}, g.color, P_GRASS, 0);
+        rlEnableBackfaceCulling();
+    }
     for (auto& s : spinners) {
         Box(s.c, {s.len, s.height, s.thick}, {200, 40, 36, 255}, -s.angle, P_METAL);
         Box(Vector3Add(s.c, {0, 0.05f, 0}), {1.3f, s.height + 0.1f, 1.3f}, {200, 200, 205, 255}, -s.angle, P_METAL);
@@ -1806,7 +1890,7 @@ static void MakeShadowMap(ShadowMap& s, int res) {
 
 // Rock spires rising from the lava, floating boulders, and a rocky underside below each solid platform.
 static void BuildScenery() {
-    for (int i = 0; i < 4; i++) rockModels[i] = LoadModelFromMesh(MakeRock(11 + i * 101, i == 3));
+    for (int i = 0; i < 6; i++) rockModels[i] = LoadModelFromMesh(MakeRock(11 + i * 101, i == 3, i < 3 ? 5 : 4));
     SetRandomSeed(7);
     const Color cliff = {100, 88, 78, 255}, dark = {72, 66, 62, 255};
     for (int i = 0; i < 26; i++) {   // spires: far ones tall, near ones shorter
@@ -1818,7 +1902,7 @@ static void BuildScenery() {
         scenery.push_back({{x, -12 + h * 0.3f, z}, {w, h, w * Rand(0.7f, 1.0f)}, Rand(0, 6.28f), i % 3, i % 4 ? cliff : dark});
         for (int k = 0; k < 3; k++) {   // boulders at its foot
             float bw = w * Rand(0.35f, 0.7f);
-            scenery.push_back({{x + Rand(-1.4f, 1.4f) * w, -12 + bw * 0.2f, z + Rand(-1.4f, 1.4f) * w}, {bw, bw * Rand(0.5f, 0.9f), bw}, Rand(0, 6.28f), (i + k) % 3, dark});
+            scenery.push_back({{x + Rand(-1.4f, 1.4f) * w, -12 + bw * 0.2f, z + Rand(-1.4f, 1.4f) * w}, {bw, bw * Rand(0.5f, 0.9f), bw}, Rand(0, 6.28f), 4 + (i + k) % 2, dark});
         }
     }
     for (int i = 0; i < 9; i++) {   // floating rocks in the distance
@@ -1826,6 +1910,12 @@ static void BuildScenery() {
         float sz = Rand(3, 9);
         scenery.push_back({{side * Rand(22, 70), Rand(12, 34), Rand(0, 220)}, {sz, sz * Rand(1.2f, 2.2f), sz * Rand(0.7f, 1.0f)}, Rand(0, 6.28f), 3, cliff});
     }
+    for (auto& p : plats)
+        if (p.kind == CHECKPOINT && p.pat == P_MOSSY) {
+            Mesh gm = MakeGrass(p.size.x, p.size.z, 1.4f);
+            grassPatches.push_back({LoadModelFromMesh(gm), {p.base.x, p.base.y + p.size.y * 0.5f, p.base.z}, p.color});
+            grassPatches.back().model.materials[0].shader = lit;
+        }
     for (auto& p : plats) {
         bool solid = p.amp == 0 && (p.kind == NORMAL || p.kind == CHECKPOINT || p.kind == GOAL) &&
                      (p.pat == P_CONCRETE || p.pat == P_MOSSY || p.pat == P_GOLD);
