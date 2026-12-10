@@ -70,7 +70,7 @@ static const float SHADOW_HALF = 36.0f;
 enum Kind { NORMAL, BOUNCE, FALLING, CONVEYOR, CHECKPOINT, GOAL, WALL, KILL };
 enum Pattern {
     P_CONCRETE = 0, P_LAVA = 1, P_NEON = 2, P_SKY = 3, P_CLOUD = 4, P_PLASTIC = 5, P_SKIN = 6, P_FABRIC = 7,
-    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21
+    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22
 };
 
 struct Platform {
@@ -304,7 +304,20 @@ static void Die() {
     }
 }
 
+// ---------- best-run ghost ----------
+// The run is sampled every GHOST_DT seconds of run time; the fastest finished run is kept and replayed.
+struct GhostFrame { Pose pose; bool dead; int checkpoint; };
+static const float GHOST_DT = 0.05f;
+static char splitText[32] = "";
+static float splitTimer = 0;
+static bool splitAhead = false;
+static std::vector<GhostFrame> ghostRec, ghostBest;
+static float ghostBestTime = 0;
+static bool showGhost = true, newBest = false;
+
 static void FullReset() {
+    ghostRec.clear();
+    newBest = false;
     for (auto& p : plats) { p.pos = p.base; p.vel = {0, 0, 0}; p.fallState = 0; }
     for (auto& c : crates) { c.pos = c.spawn; c.vel = {0, 0, 0}; c.grounded = false; }
     pieces.clear();
@@ -533,6 +546,14 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
             pl.checkpoint = g.cp;
             pl.spawn = SpawnOn(g);
             Toast("Checkpoint!");
+            for (size_t i = 0; i < ghostBest.size(); i++)   // split: ahead of or behind the best run here
+                if (ghostBest[i].checkpoint >= g.cp) {
+                    float diff = pl.time - i * GHOST_DT;
+                    snprintf(splitText, sizeof splitText, "%c%.2f", diff < 0 ? '-' : '+', fabsf(diff));
+                    splitAhead = diff < 0;
+                    splitTimer = 2.2f;
+                    break;
+                }
             sfx::Play(sfx::CHECKPOINT, 0.7f);
             Burst(SpawnOn(g), 40, {90, 255, 140, 255}, 5, 10, 0.045f, 1.0f, 18, true);
         }
@@ -737,6 +758,12 @@ void main() {
     vec3 V = normalize(viewPos - fragPos);
     if (pattern == 3) { finalColor = vec4(sky(-V), 1.0); return; }
     vec3 gn = normalize(fragNormal);
+    if (pattern == 22) {   // ghost: glows at its edges, with faint bands of light sliding up (drawn additively)
+        float rim = pow(1.0 - abs(dot(gn, V)), 2.5);
+        float scan = 0.8 + 0.2 * sin(fragPos.y * 50.0 - time * 4.0);
+        finalColor = vec4(pow(colDiffuse.rgb, vec3(2.2)) * (0.04 + 1.5 * rim) * scan, 1.0);
+        return;
+    }
     if (pattern == 4) {
         float w = max(0.0, (dot(gn, -lightDir) + 0.6) / 1.6);
         vec3 c = mix(vec3(0.45, 0.52, 0.66), vec3(2.3, 2.1, 1.9), w);
@@ -1624,31 +1651,52 @@ static void DrawBodyPiece(const Piece& q) {
     DrawPart(m, t, {1, 1, 1}, q.look.skin, P_BODY, 0);
 }
 
+static void SkinBody(const Matrix* bone);
+static void DrawFace(const Matrix* bone, Matrix world, const Look& lk);
 static void DrawCharacter(const Pose& p, const Look& lk) {
     Matrix bone[13], world;
     PoseBones(p, bone, world);
     if (body.ready) {
-        float* vp = body.mesh.vertices;
-        float* np = body.mesh.normals;
-        for (int i = 0; i < BODY_VERTS; i++) {
-            const Matrix& A = bone[body.b0[i]];
-            const Matrix& B = bone[body.b1[i]];
-            float w = body.w1[i], u = 1 - w;
-            Vector3 v = body.rest[i], nn = body.restN[i];
-            Vector3 pa = Vector3Transform(v, A), pb = Vector3Transform(v, B);
-            Vector3 na = {A.m0 * nn.x + A.m4 * nn.y + A.m8 * nn.z, A.m1 * nn.x + A.m5 * nn.y + A.m9 * nn.z, A.m2 * nn.x + A.m6 * nn.y + A.m10 * nn.z};
-            Vector3 nb = {B.m0 * nn.x + B.m4 * nn.y + B.m8 * nn.z, B.m1 * nn.x + B.m5 * nn.y + B.m9 * nn.z, B.m2 * nn.x + B.m6 * nn.y + B.m10 * nn.z};
-            vp[i * 3] = pa.x * u + pb.x * w; vp[i * 3 + 1] = pa.y * u + pb.y * w; vp[i * 3 + 2] = pa.z * u + pb.z * w;
-            np[i * 3] = na.x * u + nb.x * w; np[i * 3 + 1] = na.y * u + nb.y * w; np[i * 3 + 2] = na.z * u + nb.z * w;
-        }
-        UpdateMeshBuffer(body.mesh, 0, vp, BODY_VERTS * 3 * sizeof(float), 0);
-        UpdateMeshBuffer(body.mesh, 2, np, BODY_VERTS * 3 * sizeof(float), 0);
-        body.model.meshes[0] = body.mesh;
+        SkinBody(bone);
         body.model.materials[0].shader = depthPass ? depthSh : lit;
         SetBodyColors(lk);
         DrawPart(body.model, world, {1, 1, 1}, lk.skin, P_BODY, 0);
     }
+    DrawFace(bone, world, lk);
+}
 
+// Bend the body mesh into the pose given by the bone transforms.
+static void SkinBody(const Matrix* bone) {
+    float* vp = body.mesh.vertices;
+    float* np = body.mesh.normals;
+    for (int i = 0; i < BODY_VERTS; i++) {
+        const Matrix& A = bone[body.b0[i]];
+        const Matrix& B = bone[body.b1[i]];
+        float w = body.w1[i], u = 1 - w;
+        Vector3 v = body.rest[i], nn = body.restN[i];
+        Vector3 pa = Vector3Transform(v, A), pb = Vector3Transform(v, B);
+        Vector3 na = {A.m0 * nn.x + A.m4 * nn.y + A.m8 * nn.z, A.m1 * nn.x + A.m5 * nn.y + A.m9 * nn.z, A.m2 * nn.x + A.m6 * nn.y + A.m10 * nn.z};
+        Vector3 nb = {B.m0 * nn.x + B.m4 * nn.y + B.m8 * nn.z, B.m1 * nn.x + B.m5 * nn.y + B.m9 * nn.z, B.m2 * nn.x + B.m6 * nn.y + B.m10 * nn.z};
+        vp[i * 3] = pa.x * u + pb.x * w; vp[i * 3 + 1] = pa.y * u + pb.y * w; vp[i * 3 + 2] = pa.z * u + pb.z * w;
+        np[i * 3] = na.x * u + nb.x * w; np[i * 3 + 1] = na.y * u + nb.y * w; np[i * 3 + 2] = na.z * u + nb.z * w;
+    }
+    UpdateMeshBuffer(body.mesh, 0, vp, BODY_VERTS * 3 * sizeof(float), 0);
+    UpdateMeshBuffer(body.mesh, 2, np, BODY_VERTS * 3 * sizeof(float), 0);
+    body.model.meshes[0] = body.mesh;
+}
+
+// A glowing see-through copy of the body, for the best-run ghost.
+static void DrawGhost(const Pose& p) {
+    if (!body.ready) return;
+    Matrix bone[13], world;
+    PoseBones(p, bone, world);
+    SkinBody(bone);
+    body.model.materials[0].shader = lit;
+    DrawPart(body.model, world, {1, 1, 1}, {90, 200, 255, 255}, P_GHOST, 0);
+}
+
+// Eyes, eyelids, eyebrows and lips, following the head.
+static void DrawFace(const Matrix* bone, Matrix world, const Look& lk) {
     // eyes and eyebrows follow the head
     Matrix head = MatrixMultiply(bone[2], world);
     Matrix headRot = head; headRot.m12 = headRot.m13 = headRot.m14 = 0;
@@ -1668,6 +1716,11 @@ static void DrawCharacter(const Pose& p, const Look& lk) {
 
 struct RemoteView { int id; Pose pose; Look look; bool dead, finished; int checkpoint, deaths; float time; std::string name; };
 static std::vector<RemoteView> remoteViews;
+
+static Pose MyPose() {
+    return {pl.pos, pl.facing, pl.walk, fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK),
+            pl.vel.y, pl.grounded, pl.tumble > 0, pl.tumbleAxis, pl.tumbleAngle};
+}
 
 static void DrawScene(bool withCharacter) {
     Box({0, -12, 100}, {800, 1, 800}, WHITE, 0, P_LAVA);
@@ -1745,10 +1798,7 @@ static void DrawScene(bool withCharacter) {
     for (auto& c : crates) Box(c.pos, Vector3Scale(c.half, 2), {150, 100, 58, 255}, 0, P_WOOD);
 
     if (withCharacter && pl.dead <= 0) {
-        Pose me = {pl.pos, pl.facing, pl.walk,
-                   fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK),
-                   pl.vel.y, pl.grounded, pl.tumble > 0, pl.tumbleAxis, pl.tumbleAngle};
-        DrawCharacter(me, MyLook());
+        DrawCharacter(MyPose(), MyLook());
     }
     for (auto& r : remoteViews) if (!r.dead) DrawCharacter(r.pose, r.look);
 
@@ -1816,6 +1866,32 @@ static void SaveSettings() {
             cfg.renderScale, cfg.shadows, cfg.ao, cfg.bloom, cfg.rays, cfg.film, cfg.aa, cfg.vsync, cfg.fullscreen,
             cfg.showFps, cfg.fpsCap, cfg.fov, cfg.sens, cfg.internet, cfg.name.c_str(), cfg.lastJoin.c_str(),
             cfg.serverName.c_str(), cfg.discordOn, cfg.discordAppId.c_str());
+    fclose(f);
+}
+
+static std::string GhostPath() { return SettingsDir() + "/bestrun.bin"; }
+
+static void SaveGhost() {
+    FILE* f = fopen(GhostPath().c_str(), "wb");
+    if (!f) return;
+    uint32_t n = (uint32_t)ghostBest.size();
+    fwrite("SOG2", 1, 4, f);
+    fwrite(&ghostBestTime, sizeof ghostBestTime, 1, f);
+    fwrite(&n, sizeof n, 1, f);
+    fwrite(ghostBest.data(), sizeof(GhostFrame), n, f);
+    fclose(f);
+}
+
+static void LoadGhost() {
+    FILE* f = fopen(GhostPath().c_str(), "rb");
+    if (!f) return;
+    char magic[4] = {};
+    uint32_t n = 0;
+    float t = 0;
+    if (fread(magic, 1, 4, f) == 4 && !memcmp(magic, "SOG2", 4) && fread(&t, sizeof t, 1, f) == 1 && fread(&n, sizeof n, 1, f) == 1 && n < 200000) {
+        std::vector<GhostFrame> frames(n);
+        if (fread(frames.data(), sizeof(GhostFrame), n, f) == n && t > 0) { ghostBest.swap(frames); ghostBestTime = t; }
+    }
     fclose(f);
 }
 
@@ -2210,6 +2286,7 @@ int main(int argc, char** argv) {
 
     BuildLevel();
     BuildScenery();
+    LoadGhost();
     FullReset();
     if (mode == "host") StartHost();
     else if (mode == "join") StartJoin(startJoin);
@@ -2296,6 +2373,7 @@ int main(int argc, char** argv) {
             if (IsKeyDown(KEY_RIGHT)) camYaw -= 2.2f * frame;
             camDist = Clamp(camDist - GetMouseWheelMove(), 0.6f, 22.0f);
             if (IsKeyPressed(KEY_H)) showHelp = !showHelp;
+            if (IsKeyPressed(KEY_G)) { showGhost = !showGhost; Toast(showGhost ? "Best-run ghost on" : "Best-run ghost off"); }
         }
 
         Vector3 fwd = {sinf(camYaw), 0, cosf(camYaw)}, right = {-cosf(camYaw), 0, sinf(camYaw)};
@@ -2384,6 +2462,18 @@ int main(int argc, char** argv) {
             sfx::UpdateAmbience(Clamp(1.0f - above / 40.0f, 0.2f, 1.0f) * 0.5f, 0.1f + Clamp(above / 25.0f, 0.0f, 1.0f) * 0.18f);
         }
         if (!pl.finished) pl.time += frame;
+        {   // record this run; keep it if it beats the best
+            static bool wasFinished = false;
+            if (!pl.finished)
+                while (ghostRec.size() <= (size_t)(pl.time / GHOST_DT) && ghostRec.size() < 200000) ghostRec.push_back({MyPose(), pl.dead > 0, pl.checkpoint});
+            if (pl.finished && !wasFinished && !ghostRec.empty() && (ghostBestTime <= 0 || pl.time < ghostBestTime)) {
+                newBest = true;
+                ghostBest = ghostRec;
+                ghostBestTime = pl.time;
+                SaveGhost();
+            }
+            wasFinished = pl.finished;
+        }
         toastTimer -= frame;
         if (pl.tumble > 0) { pl.tumble -= frame; pl.tumbleAngle += 13 * frame; } else pl.tumbleAngle = 0;
 
@@ -2495,6 +2585,29 @@ int main(int argc, char** argv) {
         rlEnableDepthMask();
         rlEnableBackfaceCulling();
         DrawScene(!firstPerson);
+        if (showGhost && !pl.finished && ghostBest.size() > 1) {   // the best run, replayed at the same run time
+            float ft = pl.time / GHOST_DT;
+            size_t i = std::min((size_t)ft, ghostBest.size() - 2);
+            float k = Clamp(ft - i, 0, 1);
+            const GhostFrame &a = ghostBest[i], &b = ghostBest[i + 1];
+            bool ended = (size_t)ft >= ghostBest.size() - 1;
+            if (!a.dead && !b.dead && !ended) {
+                Pose g = a.pose;
+                g.pos = Vector3Lerp(a.pose.pos, b.pose.pos, k);
+                float df = b.pose.facing - a.pose.facing;
+                while (df > PI) df -= 2 * PI;
+                while (df < -PI) df += 2 * PI;
+                g.facing = a.pose.facing + df * k;
+                if (fabsf(b.pose.walk - a.pose.walk) < 3) g.walk = a.pose.walk + (b.pose.walk - a.pose.walk) * k;
+                if (Vector3Distance(g.pos, cam.position) > 1.2f) {
+                    rlDisableDepthMask();
+                    BeginBlendMode(BLEND_ADDITIVE);
+                    DrawGhost(g);
+                    EndBlendMode();
+                    rlEnableDepthMask();
+                }
+            }
+        }
         DrawEffects();
         EndMode3D();
         EndTextureMode();
@@ -2602,10 +2715,13 @@ int main(int argc, char** argv) {
             Text(rv.name.c_str(), sp2.x, sp2.y, 20, WHITE, true);
         }
 
-        DrawRectangleRounded({16, 16, 210, 92}, 0.25f, 10, Fade(BLACK, 0.4f));
+        float hudH = ghostBestTime > 0 ? 118 : 92;
+        DrawRectangleRounded({16, 16, 210, hudH}, 0.25f, 10, Fade(BLACK, 0.4f));
         Text(TextFormat("%d:%05.2f", mins, secs), 30, 24, 40, WHITE);
         Text(TextFormat("Deaths  %d", pl.deaths), 30, 72, 22, {255, 220, 220, 255});
-        if (cfg.showFps) Text(TextFormat("%d FPS", GetFPS()), 30, 116, 20, {200, 255, 200, 255});
+        if (ghostBestTime > 0)
+            Text(TextFormat("Best  %d:%05.2f", (int)ghostBestTime / 60, fmodf(ghostBestTime, 60)), 30, 98, 22, {150, 215, 255, 255});
+        if (cfg.showFps) Text(TextFormat("%d FPS", GetFPS()), 30, 26 + hudH, 20, {200, 255, 200, 255});
 
         int stage = pl.finished ? 8 : pl.checkpoint;
         float bw = 300, bx = sw / 2.0f - bw / 2;
@@ -2652,22 +2768,26 @@ int main(int argc, char** argv) {
             Text(announceText.c_str(), sw / 2.0f, 182, 26, Fade(WHITE, a), true);
         }
         if (toastTimer > 0) Text(toastText, sw / 2.0f, 100 - (1.8f - toastTimer) * 6, 44, Fade({120, 255, 160, 255}, fminf(1.0f, toastTimer * 2)), true);
+        splitTimer -= frame;
+        if (splitTimer > 0) Text(splitText, sw / 2.0f, 152, 34, Fade(splitAhead ? Color{110, 255, 140, 255} : Color{255, 120, 110, 255}, fminf(1.0f, splitTimer * 2)), true);
         if (pl.dead > 0) Text("Respawning...", sw / 2.0f, shh / 2.0f - 20, 36, WHITE, true);
         if (shiftLock) Text("Shift lock", 30, cfg.showFps ? 140.0f : 116.0f, 20, WHITE);
 
         if (showHelp && !menuOpen) {
             DrawRectangleRounded({16, (float)shh - 160, 400, 144}, 0.15f, 10, Fade(BLACK, 0.4f));
             const char* lines[] = {"WASD  move", "Space  jump (hold to keep jumping)", "Right mouse  look around",
-                                   "Shift  shift lock    Scroll  zoom", "R  reset    H  hide this    Esc  menu"};
+                                   "Shift  shift lock    Scroll  zoom", "R  reset    G  ghost    H  hide this    Esc  menu"};
             for (int i = 0; i < 5; i++) Text(lines[i], 30, shh - 150.0f + i * 26, 20, WHITE);
         }
 
         if (pl.finished && !menuOpen) {
-            float w = 520, h = 230, x = sw / 2.0f - w / 2, y = shh / 2.0f - h / 2;
+            float w = 520, h = 270, x = sw / 2.0f - w / 2, y = shh / 2.0f - h / 2;
             DrawRectangleRounded({x, y, w, h}, 0.15f, 10, Fade(BLACK, 0.7f));
             Text("You beat the obby!", sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
             Text(TextFormat("Time %d:%05.2f      Deaths %d", mins, secs, pl.deaths), sw / 2.0f, y + 110, 28, WHITE, true);
-            Text("Press Enter to play again", sw / 2.0f, y + 165, 24, LIGHTGRAY, true);
+            if (newBest) Text("New personal best!", sw / 2.0f, y + 155, 28, {120, 220, 255, 255}, true);
+            else Text(TextFormat("Best %d:%05.2f", (int)ghostBestTime / 60, fmodf(ghostBestTime, 60)), sw / 2.0f, y + 155, 26, {150, 215, 255, 255}, true);
+            Text("Press Enter to play again", sw / 2.0f, y + 205, 24, LIGHTGRAY, true);
         }
 
         // ---- Esc menu ----

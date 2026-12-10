@@ -24,6 +24,8 @@ push crates, ride conveyor belts and race your friends to the golden finish.
 - Graphics quality setting (Low, Medium, High) in the Esc menu for slower computers
 - Synthesized sound: footsteps, jumps, landings, the bounce pad, deaths, lava splashes,
   checkpoint chimes, a finish fanfare, and rumbling lava and wind
+- Your personal best is saved, and a glowing ghost replays your best run so you can race
+  it; each checkpoint shows how far ahead or behind it you are
 - Multiplayer for up to 12 players, a list of games on your network, server names and an
   admin panel for the host
 - Optional internet hosting (UPnP / NAT-PMP port mapping) and Discord status with Join
@@ -39,6 +41,7 @@ push crates, ride conveyor belts and race your friends to the golden finish.
 | Shift | Shift lock |
 | Scroll | Zoom |
 | R | Reset to checkpoint |
+| G | Show or hide the best-run ghost |
 | Esc | Menu: settings, online, Discord, admin |
 
 ## Playing together
