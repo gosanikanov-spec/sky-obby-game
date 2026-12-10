@@ -1538,9 +1538,18 @@ static void DrawScene(bool withCharacter) {
                 Box({p.pos.x, top + 0.012f, p.pos.z - len / 2 + off}, {p.size.x * 0.85f, 0.02f, 0.12f}, {230, 190, 50, 255}, 0, P_PLASTIC);
             }
         }
-        if (p.kind == CHECKPOINT) {
+        if (p.kind == CHECKPOINT) {   // a dark stone tile with a glowing inlay, lit once reached
             bool on = p.cp <= pl.checkpoint;
-            Box({p.pos.x, top + 0.01f, p.pos.z}, {2.6f, 0.02f, 2.6f}, on ? Color{30, 120, 60, 255} : Color{90, 92, 98, 255}, 0, on ? P_NEON : P_METAL);
+            Color glow = on ? Color{60, 255, 130, 255} : Color{70, 90, 120, 255};
+            Box({p.pos.x, top + 0.02f, p.pos.z}, {2.6f, 0.04f, 2.6f}, {62, 60, 58, 255}, 0, P_CONCRETE);
+            float pulse = on ? 0.75f + 0.25f * sinf(worldTime * 3) : 0.35f;
+            Color g = {(unsigned char)(glow.r * pulse), (unsigned char)(glow.g * pulse), (unsigned char)(glow.b * pulse), 255};
+            for (int k = 0; k < 4; k++) {
+                float o = k < 2 ? (k ? 1.05f : -1.05f) : 0;
+                Vector3 c = k < 2 ? Vector3{p.pos.x + o, top + 0.045f, p.pos.z} : Vector3{p.pos.x, top + 0.045f, p.pos.z + (k == 3 ? 1.05f : -1.05f)};
+                Box(c, k < 2 ? Vector3{0.06f, 0.012f, 2.16f} : Vector3{2.16f, 0.012f, 0.06f}, g, 0, P_GLOW);
+            }
+            Box({p.pos.x, top + 0.045f, p.pos.z}, {0.5f, 0.012f, 0.5f}, g, PI / 4, P_GLOW);
         }
         if (p.kind == GOAL) {
             Box({p.pos.x - 3.2f, top + 2, p.pos.z}, {0.4f, 4, 0.4f}, {235, 235, 235, 255}, 0, P_METAL);
