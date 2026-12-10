@@ -70,7 +70,7 @@ static const float SHADOW_HALF = 36.0f;
 enum Kind { NORMAL, BOUNCE, FALLING, CONVEYOR, CHECKPOINT, GOAL, WALL, KILL };
 enum Pattern {
     P_CONCRETE = 0, P_LAVA = 1, P_NEON = 2, P_SKY = 3, P_CLOUD = 4, P_PLASTIC = 5, P_SKIN = 6, P_FABRIC = 7,
-    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22, P_VOLCANO = 23, P_SMOKE = 24, P_PORTAL = 25, P_TERRAIN = 26, P_LEAVES = 27
+    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22, P_VOLCANO = 23, P_SMOKE = 24, P_PORTAL = 25, P_TERRAIN = 26, P_LEAVES = 27, P_GOLF = 28, P_SNOW = 29
 };
 
 struct Platform {
@@ -172,11 +172,14 @@ static void MoveAxis(Vector3& pos, Vector3 half, int axis, float d, int skipSrc,
 
 // The lobby and three levels share one world, side by side.
 struct Level { const char* name; int startPlat; int stages; Color color; Vector3 portal; };
-static const int OPEN_WORLD = 3;
-static Level levels[4] = {{"Easy", 0, 5, {80, 230, 120, 255}, {12, 0, -42}},     // +x is on your left as you face the courses
-                          {"Medium", 0, 8, {255, 190, 60, 255}, {4, 0, -42}},
-                          {"Hard", 0, 7, {255, 80, 60, 255}, {-4, 0, -42}},
-                          {"Open World", 0, 0, {80, 200, 255, 255}, {-12, 0, -42}}};
+static const int OPEN_WORLD = 3, GOLF = 4, SKI = 5, NUM_LEVELS = 6;
+static Level levels[NUM_LEVELS] = {{"Easy", 0, 5, {80, 230, 120, 255}, {15, 0, -42}},     // +x is on your left as you face the courses
+                                   {"Medium", 0, 8, {255, 190, 60, 255}, {9, 0, -42}},
+                                   {"Hard", 0, 7, {255, 80, 60, 255}, {3, 0, -42}},
+                                   {"Open World", 0, 0, {80, 200, 255, 255}, {-3, 0, -42}},
+                                   {"Golf", 0, 0, {170, 255, 120, 255}, {-9, 0, -42}},
+                                   {"Ski", 0, 0, {225, 240, 255, 255}, {-15, 0, -42}}};
+static bool HasGhost(int level) { return (level >= 0 && level < 3) || level == SKI; }
 static int lobbyPlat = 0, buildLevel = -1;
 static const Vector3 PORTAL_HALF = {1.4f, 1.9f, 0.45f};
 
@@ -352,7 +355,7 @@ static void BuildHard() {
 
 // The lobby: a grassy plaza with a portal to each level.
 static void BuildLobby() {
-    lobbyPlat = Add(0, 0, -52, 36, 1.2f, 22, NORMAL, C_MOSS, P_MOSSY);
+    lobbyPlat = Add(0, 0, -52, 42, 1.2f, 22, NORMAL, C_MOSS, P_MOSSY);
     for (auto& l : levels) {   // portal frames: two pillars and a lintel
         Vector3 c = l.portal;
         Add(c.x - 1.85f, 5.0f, c.z, 0.7f, 5.0f, 0.7f, WALL, {150, 146, 138, 255});
@@ -442,6 +445,75 @@ static Vector3 OwNormal(float x, float z) {
     return Vector3Normalize({-dx, 2 * e, -dz});
 }
 
+// ---------- golf and ski grounds ----------
+static const float GOLF_CX = -1000, GOLF_CZ = 500, GOLF_HALF = 240;
+static const float SKI_CX = 1150, SKI_CZ = 900, SKI_HALF = 330;
+
+struct GolfHole { Vector2 tee, cup; int par; float greenH, teeH; };
+static GolfHole golfHoles[3] = {{{-120, -150}, {-40, -60}, 3, 0, 0}, {{-10, -40}, {100, -120}, 3, 0, 0}, {{120, -70}, {60, 140}, 4, 0, 0}};
+static float GolfBase(float u, float v) {
+    return 6 + (Fbm3({u * 0.012f, 0, v * 0.012f}, 3, 51) - 0.47f) * 16 + (Fbm3({u * 0.04f, 0, v * 0.04f}, 2, 52) - 0.47f) * 2.5f;
+}
+static float GolfHeight(float x, float z) {
+    float u = x - GOLF_CX, v = z - GOLF_CZ;
+    float h = GolfBase(u, v);
+    for (auto& g : golfHoles) {   // greens and tees are flat-ish, with a gentle tilt on the greens
+        float dg = Vector2Distance({u, v}, g.cup), dt = Vector2Distance({u, v}, g.tee);
+        float kg = Clamp((16 - dg) / 7, 0, 1), kt = Clamp((7 - dt) / 3, 0, 1);
+        kg = kg * kg * (3 - 2 * kg); kt = kt * kt * (3 - 2 * kt);
+        h += (g.greenH + (u - g.cup.x) * 0.012f + (v - g.cup.y) * 0.006f - h) * kg;
+        h += (g.teeH - h) * kt;
+    }
+    float edge = Clamp((sqrtf(u * u + v * v) - 205) / 25, 0, 1);   // the island ends in cliffs over the lava
+    return h + (-30 - h) * edge * edge;
+}
+static int GolfLie(float x, float z) {   // 0 green, 1 fairway or tee, 2 rough
+    Vector2 p = {x - GOLF_CX, z - GOLF_CZ};
+    int lie = 2;
+    for (auto& g : golfHoles) {
+        if (Vector2Distance(p, g.cup) < 12) return 0;
+        Vector2 ab = Vector2Subtract(g.cup, g.tee);
+        float t = Clamp(Vector2DotProduct(Vector2Subtract(p, g.tee), ab) / Vector2DotProduct(ab, ab), 0, 1);
+        if (Vector2Distance(p, Vector2Add(g.tee, Vector2Scale(ab, t))) < 14) lie = 1;
+    }
+    return lie;
+}
+
+static const float SKI_KICKERS[3] = {-120, 40, 170};
+static float SkiHeight(float x, float z) {
+    float u = x - SKI_CX, v = z - SKI_CZ;
+    float t = Clamp((v + 290) / 550, 0, 1);                       // 0 at the top, 1 at the bottom
+    float h = 30 + 230 * powf(1 - t, 1.15f);
+    float wall = fmaxf(0.0f, fabsf(u) - 45);
+    h += powf(wall, 1.6f) * 0.08f;                                // valley walls keep you on the mountain
+    h += (Fbm3({u * 0.02f, 0, v * 0.02f}, 3, 61) - 0.47f) * 7;   // rolls and moguls
+    for (float k : SKI_KICKERS) {                                 // jumps: a ramp up, then a sharp lip
+        float d = v - k, w = Clamp((12 - fabsf(u)) / 4, 0, 1);
+        if (d > -14 && d < 0) h += 3.2f * (d + 14) / 14 * w;
+        else if (d >= 0 && d < 3) h += 3.2f * (1 - d / 3) * (1 - d / 3) * w;
+    }
+    return h;
+}
+struct Gate { float u, v; int state; };   // state: 0 ahead, 1 passed, 2 missed
+static std::vector<Gate> gates;
+static float skiYaw = 0, skiTurn = 0;
+static bool skiBrake = false, skiPush = false;
+static int gatesPassed = 0;
+
+static Vector3 golfBall{}, golfVel{}, golfRest{};
+static bool golfMoving = false, golfCharging = false, golfHoled = false;
+static int golfHole = 0, golfClub = 0, golfStrokes[3] = {0, 0, 0};
+static float golfCharge = 0, golfNext = 0, golfAimYaw = 0, golfSwing = 0, golfFlight = 0;
+static const float BALL_R = 0.12f, GOLF_G = 22;
+
+// The ground under any point of a level that has terrain.
+static float GroundHeight(int level, float x, float z);
+static Vector3 GroundNormal(int level, float x, float z) {
+    const float e = 0.6f;
+    float dx = GroundHeight(level, x + e, z) - GroundHeight(level, x - e, z), dz = GroundHeight(level, x, z + e) - GroundHeight(level, x, z - e);
+    return Vector3Normalize({-dx, 2 * e, -dz});
+}
+
 struct Tree { Vector3 base; float h, r; Color leaves; };   // a pine: trunk radius r
 struct Boulder { Vector3 pos; float r; int model; float yaw; };
 static std::vector<Tree> trees;
@@ -454,6 +526,10 @@ static int owOrbs = 0, owCombo = 0;
 static char owPopup[48] = "";
 static bool owDive = false;
 
+static float GroundHeight(int level, float x, float z) {
+    return level == GOLF ? GolfHeight(x, z) : level == SKI ? SkiHeight(x, z) : OwHeight(x, z);
+}
+
 static void OwPopup(const char* t) { snprintf(owPopup, sizeof owPopup, "%s", t); owPopupTimer = 1.4f; }
 
 // ---------- best-run ghost ----------
@@ -463,11 +539,12 @@ static const float GHOST_DT = 0.05f;
 static char splitText[32] = "";
 static float splitTimer = 0;
 static bool splitAhead = false;
-static std::vector<GhostFrame> ghostRec, ghostBests[3], ghostNone;
-static float ghostTimes[3] = {0, 0, 0}, ghostTimeNone = 0;
+static std::vector<GhostFrame> ghostRec, ghostBests[6], ghostNone;
+static float ghostTimes[6] = {0, 0, 0, 0, 0, 0}, ghostTimeNone = 0;
 // the best run of the level being played (empty in the lobby)
-static std::vector<GhostFrame>& GhostBest() { return pl.level >= 0 && pl.level < 3 ? ghostBests[pl.level] : (ghostNone.clear(), ghostNone); }
-static float& GhostBestTime() { return pl.level >= 0 && pl.level < 3 ? ghostTimes[pl.level] : (ghostTimeNone = 0); }
+static bool HasGhost(int level);
+static std::vector<GhostFrame>& GhostBest() { return HasGhost(pl.level) ? ghostBests[pl.level] : (ghostNone.clear(), ghostNone); }
+static float& GhostBestTime() { return HasGhost(pl.level) ? ghostTimes[pl.level] : (ghostTimeNone = 0); }
 static bool showGhost = true, newBest = false;
 
 static void FullReset() {
@@ -478,8 +555,16 @@ static void FullReset() {
     pieces.clear();
     pl.checkpoint = 0;
     pl.spawn = pl.level == OPEN_WORLD ? owStart
+             : pl.level == SKI ? Vector3{SKI_CX, SkiHeight(SKI_CX, SKI_CZ - 280) + pl.half.y + 0.05f, SKI_CZ - 280}
+             : pl.level == GOLF ? Vector3{GOLF_CX + golfHoles[0].tee.x - 1, golfHoles[0].teeH + pl.half.y + 0.05f, GOLF_CZ + golfHoles[0].tee.y}
              : pl.level >= 0 ? SpawnOn(plats[levels[pl.level].startPlat]) : Vector3{0, 0.6f + pl.half.y + 0.01f, -58};
     owCombo = 0;
+    skiYaw = 0; gatesPassed = 0;
+    for (auto& g : gates) g.state = 0;
+    golfHole = 0; golfMoving = golfCharging = golfHoled = false; golfCharge = 0;
+    for (int& st : golfStrokes) st = 0;
+    golfBall = {GOLF_CX + golfHoles[0].tee.x, golfHoles[0].teeH + BALL_R, GOLF_CZ + golfHoles[0].tee.y};
+    golfRest = golfBall; golfVel = {0, 0, 0};
     pl.facing = 0;
     pl.deaths = 0;
     pl.time = 0;
@@ -638,6 +723,29 @@ static void CollidePendulums() {
 // Rolling hills, ridges and lava rivers north of the volcano. Slopes speed you up or slow you
 // down, crests launch you, landing smoothly along a downslope gives speed and a hard flat landing
 // costs it, diving drops you fast, and glowing orbs give a burst of speed.
+// Trees and boulders are solid: bump off them and lose some speed.
+static void CollideProps() {
+    auto Bump = [&](Vector3 away, float depth) {
+        pl.pos = Vector3Add(pl.pos, Vector3Scale(away, depth));
+        float into = Vector3DotProduct(pl.vel, away);
+        if (into < 0) {
+            pl.vel = Vector3Subtract(pl.vel, Vector3Scale(away, into * 1.3f));
+            if (into < -10) { pl.vel = Vector3Scale(pl.vel, 0.7f); owCombo = 0; OwPopup("Bonk!"); sfx::Play(sfx::LAND, 0.6f, 1.3f); }
+        }
+    };
+    for (auto& t : trees) {
+        float dx = pl.pos.x - t.base.x, dz = pl.pos.z - t.base.z, rr = t.r + 0.35f;
+        if (fabsf(dx) > rr || fabsf(dz) > rr || pl.pos.y - pl.half.y > t.base.y + t.h) continue;
+        float d = sqrtf(dx * dx + dz * dz);
+        if (d < rr && d > 1e-4f) Bump({dx / d, 0, dz / d}, rr - d);
+    }
+    for (auto& b : boulders) {
+        Vector3 d = Vector3Subtract(pl.pos, b.pos);
+        float rr = b.r + 0.5f, len = Vector3Length(d);
+        if (len < rr && len > 1e-4f) Bump(Vector3Scale(d, 1.0f / len), rr - len);
+    }
+}
+
 static void StepOpenWorld(Vector3 wish, bool jumpHeld) {
     bool input = wish.x != 0 || wish.z != 0;
     Vector3 n = OwNormal(pl.pos.x, pl.pos.z);
@@ -748,31 +856,158 @@ static void StepOpenWorld(Vector3 wish, bool jumpHeld) {
             OwPopup("Boost!");
         }
     }
-    // trees and boulders are solid: bump off them and lose some speed
-    auto Bump = [&](Vector3 away, float depth) {
-        pl.pos = Vector3Add(pl.pos, Vector3Scale(away, depth));
-        float into = Vector3DotProduct(pl.vel, away);
-        if (into < 0) {
-            pl.vel = Vector3Subtract(pl.vel, Vector3Scale(away, into * 1.3f));
-            if (into < -10) { pl.vel = Vector3Scale(pl.vel, 0.7f); owCombo = 0; OwPopup("Bonk!"); sfx::Play(sfx::LAND, 0.6f, 1.3f); }
-        }
-    };
-    for (auto& t : trees) {
-        float dx = pl.pos.x - t.base.x, dz = pl.pos.z - t.base.z, rr = t.r + 0.35f;
-        if (fabsf(dx) > rr || fabsf(dz) > rr || pl.pos.y - pl.half.y > t.base.y + t.h) continue;
-        float d = sqrtf(dx * dx + dz * dz);
-        if (d < rr && d > 1e-4f) Bump({dx / d, 0, dz / d}, rr - d);
-    }
-    for (auto& b : boulders) {
-        Vector3 d = Vector3Subtract(pl.pos, b.pos);
-        float rr = b.r + 0.5f, len = Vector3Length(d);
-        if (len < rr && len > 1e-4f) Bump(Vector3Scale(d, 1.0f / len), rr - len);
-    }
+    CollideProps();
     if (pl.pos.y < KILL_Y) Die();
+}
+
+// Skiing: the skis point where you steer, the edges grip so sideways motion turns into speed
+// along them, the slope pulls you down, S snowplows, W skates when slow.
+static void StepSki(bool jumpHeld) {
+    float speed = Vector3Length(pl.vel);
+    skiYaw += skiTurn * (1.5f + 1.2f / (1 + speed * 0.15f)) * DT;
+    Vector3 n = GroundNormal(SKI, pl.pos.x, pl.pos.z), v = pl.vel;
+    Vector3 hd = {sinf(skiYaw), 0, cosf(skiYaw)};
+    if (pl.grounded) {
+        hd = Vector3Normalize(Vector3Subtract(hd, Vector3Scale(n, Vector3DotProduct(hd, n))));
+        Vector3 lat = Vector3Normalize(Vector3CrossProduct(n, hd));
+        const float SKI_G = 30;
+        Vector3 gt = Vector3Subtract({0, -SKI_G, 0}, Vector3Scale(n, -SKI_G * n.y));
+        v = Vector3Add(v, Vector3Scale(gt, DT));
+        float vf = Vector3DotProduct(v, hd), vl = Vector3DotProduct(v, lat);
+        float grip = skiBrake ? 4.0f : 7.0f;
+        float lost = vl * (1 - expf(-grip * DT));
+        vl -= lost;
+        if (vf > 0) vf += fabsf(lost) * 0.5f;                                   // carving keeps much of the speed
+        if (skiBrake) vf -= copysignf(fminf(fabsf(vf), 9 * DT), vf);           // snowplow
+        if (pl.finished) { vf -= copysignf(fminf(fabsf(vf), 14 * DT), vf); vl *= 0.95f; }   // stop in the finish area
+        if (skiPush && vf < 7) vf += 6 * DT;                                    // skating
+        vf -= copysignf(fminf(fabsf(vf), 0.5f * DT), vf);                       // snow friction
+        v = Vector3Add(Vector3Scale(hd, vf), Vector3Scale(lat, vl));
+        if (fabsf(lost) > 0.02f && speed > 8 && GetRandomValue(0, 3) == 0)     // snow spray off the edges
+            Burst(Vector3Subtract(pl.pos, {0, pl.half.y, 0}), 2, {245, 250, 255, 255}, 2.5f, 2.0f, 0.06f, 0.5f, 6);
+        if (pl.jumpBuf > 0 || jumpHeld) {
+            v.y = fmaxf(v.y, 0.0f) + JUMP * 0.7f;
+            pl.jumpBuf = 0;
+            pl.grounded = false;
+            sfx::Play(sfx::JUMP, 0.45f, 0.9f);
+        }
+    } else v.y -= OW_G * DT;
+    speed = Vector3Length(v);
+    v = Vector3Scale(v, fmaxf(0.0f, 1.0f - 0.005f * speed * DT));   // air drag: about 170 km/h straight down
+    if (speed > 55) v = Vector3Scale(v, 55 / speed);
+
+    Vector3 prev = pl.pos;
+    pl.pos = Vector3Add(pl.pos, Vector3Scale(v, DT));
+    float h = SkiHeight(pl.pos.x, pl.pos.z), feet = pl.pos.y - pl.half.y;
+    n = GroundNormal(SKI, pl.pos.x, pl.pos.z);
+    if (pl.grounded) {
+        if (feet <= h + 0.06f) {
+            pl.pos.y = h + pl.half.y;
+            float vn = Vector3DotProduct(v, n);
+            if (vn < 0) v = Vector3Subtract(v, Vector3Scale(n, vn));
+        } else pl.grounded = false;   // off a lip
+    } else if (feet <= h) {
+        pl.pos.y = h + pl.half.y;
+        float vn = Vector3DotProduct(v, n);
+        v = Vector3Subtract(v, Vector3Scale(n, vn));
+        if (-vn > 12) sfx::Play(sfx::LAND, Clamp(-vn / 40, 0.3f, 0.9f), 1.1f);
+        pl.grounded = true;
+    }
+    pl.vel = v;
+    pl.groundVel = {0, 0, 0};
+    pl.facing = skiYaw;
+    pl.jumpBuf -= DT;
+    CollideProps();
+
+    // gates and the finish line, crossed downhill
+    float pv = prev.z - SKI_CZ, cv = pl.pos.z - SKI_CZ, cu = pl.pos.x - SKI_CX;
+    for (auto& g : gates)
+        if (g.state == 0 && pv < g.v && cv >= g.v) {
+            if (fabsf(cu - g.u) <= 2.3f) { g.state = 1; gatesPassed++; sfx::Play(sfx::STEP, 0.6f, 2.2f); }
+            else { g.state = 2; pl.time += 2; OwPopup("Missed gate  +2s"); sfx::Play(sfx::DEATH, 0.4f, 1.4f); }
+        }
+    if (!pl.finished && pv < 250 && cv >= 250) {
+        pl.finished = true;
+        sfx::Play(sfx::GOAL, 0.8f);
+        for (Color c : {Color{255, 210, 60, 255}, Color{90, 200, 255, 255}}) Burst(Vector3Add(pl.pos, {0, 1, 0}), 30, c, 7, 14, 0.05f, 1.8f, 16, true);
+    }
+}
+
+// Golf: the ball flies, bounces and rolls over the island; the player stands beside it.
+static void NextGolfHole() {
+    golfHole++;
+    golfHoled = false;
+    if (golfHole >= 3) { golfHole = 2; pl.finished = true; sfx::Play(sfx::GOAL, 0.8f); return; }
+    GolfHole& g = golfHoles[golfHole];
+    golfBall = {GOLF_CX + g.tee.x, g.teeH + BALL_R, GOLF_CZ + g.tee.y};
+    golfRest = golfBall; golfVel = {0, 0, 0}; golfMoving = false;
+}
+
+static void StepGolf() {
+    if (golfHoled) { golfNext -= DT; if (golfNext <= 0) NextGolfHole(); }
+    if (golfMoving) {
+        Vector3 v = golfVel;
+        float h = GolfHeight(golfBall.x, golfBall.z);
+        Vector3 n = GroundNormal(GOLF, golfBall.x, golfBall.z);
+        bool onGround = golfBall.y - BALL_R <= h + 0.002f;
+        int lie = GolfLie(golfBall.x, golfBall.z);
+        float speed = Vector3Length(v);
+        if (onGround) {
+            golfBall.y = h + BALL_R;
+            float vn = Vector3DotProduct(v, n);
+            if (vn < -1.5f) {   // bounce, softer on the green
+                float rest = lie == 0 ? 0.2f : lie == 1 ? 0.3f : 0.15f;
+                v = Vector3Subtract(v, Vector3Scale(n, vn * (1 + rest)));
+                v = Vector3Scale(v, lie == 2 ? 0.6f : 0.8f);
+            } else {   // roll: down the slope, slowed by the grass
+                if (vn < 0) v = Vector3Subtract(v, Vector3Scale(n, vn));
+                Vector3 gt = Vector3Subtract({0, -GOLF_G, 0}, Vector3Scale(n, -GOLF_G * n.y));
+                v = Vector3Add(v, Vector3Scale(gt, DT));
+                float fr = lie == 0 ? 1.8f : lie == 1 ? 3.5f : 7.0f;
+                float sp = Vector3Length(v);
+                if (sp > fr * DT) v = Vector3Scale(v, (sp - fr * DT) / sp);
+                else v = {0, 0, 0};
+                if (Vector3Length(v) < 0.5f && Vector3Length(gt) < fr * 1.8f) v = {0, 0, 0};   // grass holds a slow ball
+            }
+        } else {
+            v.y -= GOLF_G * DT;
+            v = Vector3Scale(v, 1 - 0.002f * speed * DT);
+        }
+        golfBall = Vector3Add(golfBall, Vector3Scale(v, DT));
+        golfVel = v;
+        GolfHole& g = golfHoles[golfHole];
+        Vector3 cup = {GOLF_CX + g.cup.x, g.greenH, GOLF_CZ + g.cup.y};
+        if (!golfHoled && Vector2Distance({golfBall.x, golfBall.z}, {cup.x, cup.z}) < 0.32f && Vector3Length(v) < 3.5f && golfBall.y < cup.y + 0.5f) {
+            golfHoled = true;
+            golfMoving = false;
+            golfBall = Vector3Add(cup, {0, -0.15f, 0});
+            int d = golfStrokes[golfHole] - g.par;
+            Toast(golfStrokes[golfHole] == 1 ? "Hole in one!" : d <= -2 ? "Eagle!" : d == -1 ? "Birdie!" : d == 0 ? "Par" : d == 1 ? "Bogey" : "Double bogey");
+            sfx::Play(sfx::CHECKPOINT, 0.8f);
+            Burst(Vector3Add(cup, {0, 0.3f, 0}), 40, {255, 255, 255, 255}, 4, 8, 0.05f, 1.0f, 14, true);
+            golfNext = 2.5f;
+        } else if (golfBall.y < KILL_Y) {   // into the lava: one stroke penalty, back where it was
+            golfStrokes[golfHole]++;
+            golfBall = golfRest; golfVel = {0, 0, 0}; golfMoving = false;
+            Toast("Lava!  +1 stroke");
+            sfx::Play(sfx::SPLASH, 0.7f);
+        } else if ((onGround && Vector3Length(golfVel) < 0.12f) || (golfFlight += DT) > 12) {
+            golfMoving = false; golfVel = {0, 0, 0}; golfRest = golfBall;
+        }
+    }
+    // the player stands beside the ball, side-on to the shot
+    Vector3 side = {cosf(golfAimYaw), 0, -sinf(golfAimYaw)};
+    Vector3 at = Vector3Add(golfMoving || golfHoled ? golfRest : golfBall, Vector3Scale(side, 0.75f));
+    pl.pos = {at.x, GolfHeight(at.x, at.z) + pl.half.y, at.z};
+    pl.vel = {0, 0, 0};
+    pl.grounded = true;
+    pl.facing = golfAimYaw - PI / 2;
 }
 
 static void StepPlayer(Vector3 wish, bool jumpHeld) {
     if (pl.level == OPEN_WORLD) { StepOpenWorld(wish, jumpHeld); return; }
+    if (pl.level == SKI) { StepSki(jumpHeld); return; }
+    if (pl.level == GOLF) { StepGolf(); return; }
     bool control = pl.tumble <= 0;
     Vector3 ref = pl.grounded ? pl.groundVel : Vector3{0, 0, 0};
     float rx = pl.vel.x - ref.x, rz = pl.vel.z - ref.z;
@@ -983,6 +1218,7 @@ in vec3 localNormal;
 in vec4 vcol;
 uniform vec3 shirtCol, pantsCol, shoeCol, hairCol;
 uniform int detail;
+uniform vec4 golfHolesU[3];   // per hole: tee x, z and cup x, z
 uniform vec4 colDiffuse;
 uniform vec3 viewPos;
 uniform vec3 lightDir;
@@ -1276,6 +1512,37 @@ void main() {
         float edge = smoothstep(0.75, 1.0, max(abs(q.x), abs(q.y)));
         albedo = base * 0.05; rough = 0.3;
         emit = base * (0.35 + 1.6 * swirl * n + 1.6 * smoothstep(0.5, 0.0, r) + 2.0 * edge);
+    } else if (pattern == 28) {   // golf island: mown fairways with stripes, smooth greens, tees, rough, rocky cliffs
+        vec2 p = fragPos.xz;
+        float fair = 0.0, green = 0.0, tee = 0.0;
+        for (int i = 0; i < 3; i++) {
+            vec2 a = golfHolesU[i].xy, b = golfHolesU[i].zw, ab = b - a;
+            float t = clamp(dot(p - a, ab) / dot(ab, ab), 0.0, 1.0);
+            float d = length(p - (a + t * ab)) + (fbm(vec3(p * 0.06, 1.0)) - 0.5) * 6.0;
+            fair = max(fair, smoothstep(15.0, 13.0, d));
+            green = max(green, smoothstep(12.5, 11.5, length(p - b)));
+            tee = max(tee, smoothstep(4.5, 4.0, max(abs(p.x - a.x), abs(p.y - a.y))));
+        }
+        float f = fbm(fragPos * 0.08), k = fbm(fragPos * 3.0);
+        vec3 roughC = vec3(0.09, 0.2, 0.04) * (0.6 + 0.7 * f) * (0.8 + 0.4 * k);
+        float stripe = step(0.5, fract(dot(p, vec2(0.7, 0.7)) * 0.09));
+        vec3 fw = vec3(0.16, 0.36, 0.07) * (0.9 + 0.14 * stripe) * (0.93 + 0.12 * k);
+        vec3 gr = vec3(0.2, 0.44, 0.1) * (0.96 + 0.06 * k);
+        albedo = mix(mix(roughC, fw, fair), gr, max(green, tee));
+        float slope = 1.0 - gn.y;
+        albedo = mix(albedo, vec3(0.3, 0.27, 0.24) * (0.6 + 0.5 * fbm(fragPos * 0.5)), smoothstep(0.45, 0.65, slope));
+        albedo = mix(albedo, vec3(0.05, 0.04, 0.035), smoothstep(2.0, -9.0, fragPos.y));
+        rough = mix(0.85, 0.6, max(green, fair)); h = k * (1.0 - green); bump = 0.006;
+    } else if (pattern == 29) {   // snow: groomed lines on the piste, sparkles, rock showing on the steepest parts
+        vec3 wp = fragPos;
+        float f = fbm(wp * 0.3), g = fbm(wp * 2.0);
+        vec3 snow = vec3(0.9, 0.93, 0.98) * (0.92 + 0.08 * f);
+        float piste = smoothstep(42.0, 34.0, abs(wp.x - 1150.0));
+        snow *= 1.0 - piste * 0.035 * (sin(wp.x * 25.0) * 0.5 + 0.5);
+        float rockW = smoothstep(0.6, 0.8, 1.0 - gn.y + (g - 0.5) * 0.2);
+        albedo = mix(snow, vec3(0.28, 0.27, 0.29) * (0.6 + 0.6 * g), rockW);
+        rough = mix(0.55, 0.9, rockW); sss = 0.35 * (1.0 - rockW); h = f * 0.5 + g * 0.5; bump = 0.02;
+        emit = vec3(1.0) * step(0.996, hash3(floor(wp * 25.0))) * max(dot(gn, -lightDir), 0.0) * 1.5 * (1.0 - rockW);   // glints
     } else if (pattern == 27) {   // pine needles: dark, clumpy, light shining through at the edges
         float f = fbm(fragPos * 1.8), g = fbm(fragPos * 7.0);
         albedo = base * (0.45 + 0.7 * f) * (0.75 + 0.4 * g);
@@ -1813,15 +2080,16 @@ static Mesh MakeVolcano() {
 static Model volcano{};
 
 // The open world's ground, in square chunks so far ones can be skipped.
-struct TerrainChunk { Model model; Vector3 centre; };
+struct TerrainChunk { Model model; Vector3 centre; int pattern; };
 static std::vector<TerrainChunk> terrain;
 
-static void BuildOpenWorld() {
-    const int CH = 12, N = 33;   // 12 x 12 chunks of 32 x 32 quads
-    float size = OW_HALF * 2 / CH;
+// Ground mesh for a level with terrain, in CH x CH chunks of 32 x 32 quads.
+static void BuildGround(int level, float cx0, float cz0, float half, int CH, int pattern) {
+    const int N = 33;
+    float size = half * 2 / CH;
     for (int cz = 0; cz < CH; cz++)
         for (int cx = 0; cx < CH; cx++) {
-            float x0 = -OW_HALF + cx * size, z0 = OW_CZ - OW_HALF + cz * size;
+            float x0 = cx0 - half + cx * size, z0 = cz0 - half + cz * size;
             Mesh m = {};
             m.vertexCount = N * N;
             m.triangleCount = (N - 1) * (N - 1) * 2;
@@ -1831,7 +2099,7 @@ static void BuildOpenWorld() {
             float step = size / (N - 1);
             std::vector<float> hg((N + 2) * (N + 2));   // heights with a one-point border, each computed once
             for (int j = 0; j < N + 2; j++)
-                for (int i = 0; i < N + 2; i++) hg[j * (N + 2) + i] = OwHeight(x0 + (i - 1) * step, z0 + (j - 1) * step);
+                for (int i = 0; i < N + 2; i++) hg[j * (N + 2) + i] = GroundHeight(level, x0 + (i - 1) * step, z0 + (j - 1) * step);
             for (int j = 0; j < N; j++)
                 for (int i = 0; i < N; i++) {
                     auto Hg = [&](int a, int b) { return hg[(b + 1) * (N + 2) + (a + 1)]; };
@@ -1848,9 +2116,30 @@ static void BuildOpenWorld() {
                     for (int e = 0; e < 6; e++) m.indices[t++] = q[e];
                 }
             UploadMesh(&m, false);
-            terrain.push_back({LoadModelFromMesh(m), {x0 + size / 2, 0, z0 + size / 2}});
+            terrain.push_back({LoadModelFromMesh(m), {x0 + size / 2, 0, z0 + size / 2}, pattern});
             terrain.back().model.materials[0].shader = lit;
         }
+}
+
+static void BuildOpenWorld() {
+    BuildGround(OPEN_WORLD, 0, OW_CZ, OW_HALF, 12, P_TERRAIN);
+    // golf: greens and tees sit at the ground height around them
+    for (auto& g : golfHoles) { g.greenH = GolfBase(g.cup.x, g.cup.y); g.teeH = GolfBase(g.tee.x, g.tee.y); }
+    BuildGround(GOLF, GOLF_CX, GOLF_CZ, GOLF_HALF, 8, P_GOLF);
+    BuildGround(SKI, SKI_CX, SKI_CZ, SKI_HALF, 10, P_SNOW);
+    for (int i = 0; i < 15; i++) {   // slalom gates down the piste, left and right
+        float v = -250 + i * 33;
+        bool nearKicker = false;
+        for (float k : SKI_KICKERS) if (fabsf(v - k) < 12) nearKicker = true;
+        if (!nearKicker) gates.push_back({(i % 2 ? 12.0f : -12.0f) + Rand(-3, 3), v, 0});
+    }
+    for (int i = 0; i < 900 && trees.size() < 1400; i++) {   // snowy pines up the valley walls and along the piste
+        float u = (GetRandomValue(0, 1) ? 1 : -1) * Rand(30, 160), v = Rand(-300, 300);
+        float x = SKI_CX + u, z = SKI_CZ + v, h = SkiHeight(x, z);
+        if (fabsf(u) < 34 && Rand(0, 1) < 0.7f) continue;
+        float th = Rand(6, 12);
+        trees.push_back({{x, h - 0.3f, z}, th, th * 0.035f, {150, 172, 160, 255}});
+    }
     // start on gentle, high ground near the south edge
     float best = -1e9f;
     for (int i = 0; i < 400; i++) {
@@ -2244,9 +2533,23 @@ static void DrawBodyPiece(const Piece& q) {
 
 static void SkinBody(const Matrix* bone);
 static void DrawFace(const Matrix* bone, Matrix world, const Look& lk);
-static void DrawCharacter(const Pose& p, const Look& lk, int animId) {
+static void DrawCharacter(const Pose& p, const Look& lk, int animId, int mode) {
     Matrix bone[13], world;
-    PoseBones(p, AnimateRig(p, &anims[animId]), bone, world);
+    Rig r = AnimateRig(p, &anims[animId]);
+    if (mode == SKI) {   // skiing stance: knees and hips bent, leaning forward, arms out front
+        for (int k = 0; k < 2; k++) { r.knee[k] += 0.55f; r.leg[k] += 0.3f; r.arm[k] = 0.45f; r.elbow[k] = 0.7f; r.foot[k] = 0; }
+        r.lean += 0.22f; r.splay = 0.25f; r.twist = 0; r.headYaw = 0;
+    } else if (mode == GOLF) {   // addressing the ball, and the swing: back, through, follow-through
+        for (int k = 0; k < 2; k++) { r.knee[k] += 0.25f; r.leg[k] += 0.12f; r.arm[k] = 0.55f; r.elbow[k] = 0.15f; }
+        r.lean += 0.35f; r.splay = 0.0f; r.headYaw = 0;
+        if (animId == -1 && golfSwing > 0) {
+            float t = 1 - golfSwing;
+            float turn = t < 0.35f ? -1.3f * (t / 0.35f) : -1.3f + 2.6f * fminf(1.0f, (t - 0.35f) / 0.25f);
+            r.twist = turn * 0.6f;
+            for (int k = 0; k < 2; k++) r.arm[k] = 0.55f + fabsf(turn) * 0.8f;
+        }
+    }
+    PoseBones(p, r, bone, world);
     if (body.ready) {
         SkinBody(bone);
         body.model.materials[0].shader = depthPass ? depthSh : lit;
@@ -2254,6 +2557,31 @@ static void DrawCharacter(const Pose& p, const Look& lk, int animId) {
         DrawPart(body.model, world, {1, 1, 1}, lk.skin, P_BODY, 0);
     }
     DrawFace(bone, world, lk);
+    if (mode == SKI) {   // skis, lying along the slope and pointing where the skier faces
+        Vector3 n = GroundNormal(SKI, p.pos.x, p.pos.z);
+        Vector3 hd = {sinf(p.facing), 0, cosf(p.facing)};
+        Vector3 Z = Vector3Normalize(Vector3Subtract(hd, Vector3Scale(n, Vector3DotProduct(hd, n)))), X = Vector3CrossProduct(n, Z);
+        Matrix rot = MatrixIdentity();
+        rot.m0 = X.x; rot.m1 = X.y; rot.m2 = X.z; rot.m4 = n.x; rot.m5 = n.y; rot.m6 = n.z; rot.m8 = Z.x; rot.m9 = Z.y; rot.m10 = Z.z;
+        for (int k = 0; k < 2; k++) {
+            float side = k ? 1.0f : -1.0f;
+            Vector3 ankle = Vector3Transform(BodyLocal(Side(J_ANKLE, side)), MatrixMultiply(bone[7 + k], world));
+            Vector3 at = Vector3Add(Vector3Subtract(ankle, Vector3Scale(n, 0.1f)), Vector3Scale(Z, 0.12f));
+            Ellipsoid(at, {0.05f, 0.012f, 0.85f}, k ? Color{230, 60, 40, 255} : Color{230, 60, 40, 255}, P_PLASTIC, rot);
+        }
+    }
+    if (mode == GOLF && animId == -1) {   // the club: from the hands down to the ball, swung around with the body
+        Vector3 hands = Vector3Scale(Vector3Add(Vector3Transform(BodyLocal(Side(J_WRIST, -1)), MatrixMultiply(bone[11], world)),
+                                                Vector3Transform(BodyLocal(Side(J_WRIST, 1)), MatrixMultiply(bone[12], world))), 0.5f);
+        Vector3 to = Vector3Normalize(Vector3Subtract(Vector3Add(golfRest, {0, 0.05f, 0}), hands));
+        if (golfSwing > 0) {
+            float t = 1 - golfSwing, turn = t < 0.35f ? -1.3f * (t / 0.35f) : -1.3f + 2.6f * fminf(1.0f, (t - 0.35f) / 0.25f);
+            to = Vector3RotateByAxisAngle(to, {sinf(p.facing), 0, cosf(p.facing)}, -turn * 1.2f);
+        }
+        Vector3 head = Vector3Add(hands, Vector3Scale(to, 1.05f));
+        Capsule(hands, head, 0.014f, 0.01f, {60, 60, 66, 255}, P_METAL);
+        Ellipsoid(head, {0.05f, 0.035f, 0.035f}, {180, 180, 186, 255}, P_METAL);
+    }
 }
 
 // Bend the body mesh into the pose given by the bone transforms.
@@ -2322,16 +2650,60 @@ static void DrawVolcanoSmoke() {
 }
 
 static Pose MyPose() {
-    return {pl.pos, pl.facing, pl.walk, fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK),
+    float amt = pl.level == SKI || pl.level == GOLF ? 0.0f : fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK);
+    return {pl.pos, pl.facing, pl.walk, amt,
             pl.vel.y, pl.grounded, pl.tumble > 0, pl.tumbleAxis, pl.tumbleAngle};
 }
 
 static void DrawScene(bool withCharacter) {
-    Box({0, -12, 700}, {2600, 1, 2600}, WHITE, 0, P_LAVA);
-    for (auto& t : terrain) {   // the open world's ground: near chunks only for shadows, nothing far away
+    Box({0, -12, 700}, {3400, 1, 2600}, WHITE, 0, P_LAVA);
+    for (auto& t : terrain) {   // ground of the open world, golf island and ski mountain: near chunks only for shadows
         float d = Vector2Distance({t.centre.x, t.centre.z}, {pl.pos.x, pl.pos.z});
         if (d > (depthPass ? 110.0f : 650.0f)) continue;
-        DrawPart(t.model, MatrixIdentity(), {1, 1, 1}, {255, 255, 255, 255}, P_TERRAIN, 0);
+        DrawPart(t.model, MatrixIdentity(), {1, 1, 1}, {255, 255, 255, 255}, t.pattern, 0);
+    }
+    if (Vector2Distance({pl.pos.x, pl.pos.z}, {SKI_CX, SKI_CZ}) < 700) {   // slalom gates and the finish banner
+        for (auto& g : gates) {
+            Color c = g.state == 1 ? Color{90, 230, 120, 255} : g.state == 2 ? Color{120, 120, 120, 255} : (g.u > 0 ? Color{220, 40, 40, 255} : Color{40, 90, 220, 255});
+            for (float side : {-2.0f, 2.0f}) {
+                float x = SKI_CX + g.u + side, z = SKI_CZ + g.v, h = SkiHeight(x, z);
+                Box({x, h + 0.9f, z}, {0.07f, 1.8f, 0.07f}, c, 0, P_PLASTIC);
+                Box({x - side * 0.3f, h + 1.45f, z}, {0.6f, 0.5f, 0.02f}, c, 0, P_FABRIC);
+            }
+        }
+        float fz = SKI_CZ + 250, fh = SkiHeight(SKI_CX, fz);
+        for (float side : {-14.0f, 14.0f}) Box({SKI_CX + side, fh + 2.5f, fz}, {0.4f, 5, 0.4f}, {235, 235, 235, 255}, 0, P_METAL);
+        for (int k = 0; k < 14; k++)
+            Box({SKI_CX - 13 + k * 2.0f, fh + 5, fz}, {2.0f, 0.8f, 0.2f}, k % 2 ? Color{24, 24, 26, 255} : Color{240, 240, 240, 255}, 0, P_PLASTIC);
+    }
+    if (Vector2Distance({pl.pos.x, pl.pos.z}, {GOLF_CX, GOLF_CZ}) < 600) {   // golf: cups and flags, the ball, the aiming line
+        for (int i = 0; i < 3; i++) {
+            GolfHole& g = golfHoles[i];
+            Vector3 cup = {GOLF_CX + g.cup.x, g.greenH, GOLF_CZ + g.cup.y};
+            if (!depthPass) Ellipsoid(Vector3Add(cup, {0, 0.005f, 0}), {0.3f, 0.01f, 0.3f}, {10, 10, 10, 255}, P_PLASTIC);
+            Box(Vector3Add(cup, {0, 1.6f, 0}), {0.05f, 3.2f, 0.05f}, {240, 240, 240, 255}, 0, P_PLASTIC);
+            float wave = sinf(worldTime * 3 + i) * 0.15f;
+            Box(Vector3Add(cup, {0.42f, 2.9f, 0}), {0.8f, 0.5f, 0.03f}, i == golfHole ? Color{230, 40, 40, 255} : Color{240, 200, 60, 255}, wave, P_FABRIC);
+        }
+        if (pl.level == GOLF) {
+            Ellipsoid(golfBall, {BALL_R, BALL_R, BALL_R}, {245, 245, 245, 255}, P_PLASTIC);
+            if (!depthPass && !golfMoving && !golfHoled) {   // where the shot will go at this power
+                float power = golfCharging ? golfCharge : 0.6f;
+                float loft = golfClub == 0 ? 28 * DEG2RAD : 0, speed = (golfClub == 0 ? 42.0f : 9.0f) * power;
+                Vector3 v = {sinf(golfAimYaw) * cosf(loft) * speed, sinf(loft) * speed, cosf(golfAimYaw) * cosf(loft) * speed};
+                Vector3 b = golfBall;
+                for (int k = 0; k < 90; k++) {
+                    for (int sub = 0; sub < 4; sub++) {
+                        v.y -= GOLF_G / 120.0f;
+                        b = Vector3Add(b, Vector3Scale(v, 1 / 120.0f));
+                    }
+                    if (golfClub == 1) b.y = GolfHeight(b.x, b.z) + BALL_R;
+                    if (b.y < GolfHeight(b.x, b.z)) break;
+                    if (k % 2 == 0) Ellipsoid(b, {0.05f, 0.05f, 0.05f}, {255, 255, 255, 255}, P_GLOW);
+                    if (golfClub == 1 && k > speed * 2) break;
+                }
+            }
+        }
     }
     for (auto& t : trees) {   // pines: a trunk and three tapering tiers of needles
         float d = Vector2Distance({t.base.x, t.base.z}, {pl.pos.x, pl.pos.z});
@@ -2452,9 +2824,9 @@ static void DrawScene(bool withCharacter) {
     for (auto& c : crates) Box(c.pos, Vector3Scale(c.half, 2), {150, 100, 58, 255}, 0, P_WOOD);
 
     if (withCharacter && pl.dead <= 0) {
-        DrawCharacter(MyPose(), MyLook(), -1);
+        DrawCharacter(MyPose(), MyLook(), -1, pl.level);
     }
-    for (auto& r : remoteViews) if (!r.dead) DrawCharacter(r.pose, r.look, r.id);
+    for (auto& r : remoteViews) if (!r.dead) DrawCharacter(r.pose, r.look, r.id, r.level);
 
     for (auto& q : pieces) {
         if (q.bone >= 0) DrawBodyPiece(q);
@@ -2492,7 +2864,7 @@ static net::PlayerState MyState() {
     net::PlayerState s = {};
     s.x = pl.pos.x; s.y = pl.pos.y; s.z = pl.pos.z;
     s.facing = pl.facing; s.walk = pl.walk; s.vy = pl.vel.y;
-    s.amt = fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK);
+    s.amt = MyPose().amt;
     s.tumbleAngle = pl.tumbleAngle; s.tax = pl.tumbleAxis.x; s.taz = pl.tumbleAxis.z;
     s.flags = (pl.grounded ? 1 : 0) | (pl.tumble > 0 ? 2 : 0) | (pl.dead > 0 ? 4 : 0) | (pl.finished ? 8 : 0) | (((pl.level + 1) & 7) << 4);
     s.checkpoint = (uint8_t)pl.checkpoint;
@@ -2524,12 +2896,12 @@ static void SaveSettings() {
 }
 
 static std::string GhostPath(int level) {
-    const char* file[3] = {"bestrun_easy.bin", "bestrun.bin", "bestrun_hard.bin"};
+    const char* file[6] = {"bestrun_easy.bin", "bestrun.bin", "bestrun_hard.bin", "", "", "bestrun_ski.bin"};
     return SettingsDir() + "/" + file[level];
 }
 
 static void SaveGhost() {
-    if (pl.level < 0 || pl.level > 2) return;
+    if (!HasGhost(pl.level)) return;
     FILE* f = fopen(GhostPath(pl.level).c_str(), "wb");
     if (!f) return;
     uint32_t n = (uint32_t)GhostBest().size();
@@ -2541,7 +2913,7 @@ static void SaveGhost() {
 }
 
 static void LoadGhost() {
-    for (int level = 0; level < 3; level++) {
+    for (int level : {0, 1, 2, 5}) {
     FILE* f = fopen(GhostPath(level).c_str(), "rb");
     if (!f) continue;
     char magic[4] = {};
@@ -2910,6 +3282,7 @@ int main(int argc, char** argv) {
     locTaperDepth = GetShaderLocation(depthSh, "taper");
     locShirt = GetShaderLocation(lit, "shirtCol"); locPants = GetShaderLocation(lit, "pantsCol");
     locShoe = GetShaderLocation(lit, "shoeCol"); locHair = GetShaderLocation(lit, "hairCol");
+    int locGolfHoles = GetShaderLocation(lit, "golfHolesU");
     int locView = GetShaderLocation(lit, "viewPos"), locTime = GetShaderLocation(lit, "time");
     int locDetail = GetShaderLocation(lit, "detail");
     int locLightVP = GetShaderLocation(lit, "lightVP"), locShadow = GetShaderLocation(lit, "shadowMap");
@@ -2964,6 +3337,15 @@ int main(int argc, char** argv) {
     BuildLevel();
     BuildScenery();
     LoadGhost();
+    {   // the golf holes, for the golf course shading
+        float hv[12];
+        for (int i = 0; i < 3; i++) {
+            hv[i * 4] = GOLF_CX + golfHoles[i].tee.x; hv[i * 4 + 1] = GOLF_CZ + golfHoles[i].tee.y;
+            hv[i * 4 + 2] = GOLF_CX + golfHoles[i].cup.x; hv[i * 4 + 3] = GOLF_CZ + golfHoles[i].cup.y;
+        }
+        SetShaderValueV(lit, locGolfHoles, hv, SHADER_UNIFORM_VEC4, 3);
+    }
+
     FullReset();
     if (mode == "host") StartHost();
     else if (mode == "join") StartJoin(startJoin);
@@ -3064,8 +3446,37 @@ int main(int argc, char** argv) {
         if (!alive) wish = {0, 0, 0};
         bool jumpHeld = alive && IsKeyDown(KEY_SPACE);
         owDive = alive && pl.level == OPEN_WORLD && !pl.grounded && (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_E));
+        // skiing: A and D steer the skis, S snowplows, W skates
+        skiTurn = alive && pl.level == SKI ? (float)(IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) - (float)(IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) : 0;
+        skiBrake = alive && pl.level == SKI && (IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN));
+        skiPush = alive && pl.level == SKI && (IsKeyDown(KEY_W) || IsKeyDown(KEY_UP));
+        if (pl.level == GOLF && !menuOpen) {   // golf: A and D aim, hold Space for power and let go to swing, Q changes club
+            golfAimYaw += ((float)IsKeyDown(KEY_A) - (float)IsKeyDown(KEY_D)) * 1.2f * frame;
+            if (!shiftLock && !IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) camYaw += atan2f(sinf(golfAimYaw - camYaw), cosf(golfAimYaw - camYaw)) * fminf(1.0f, 6 * frame);
+            else golfAimYaw = camYaw;
+            bool green = GolfLie(golfBall.x, golfBall.z) == 0;
+            static bool wasGreen = false;
+            if (green != wasGreen) golfClub = green ? 1 : 0;
+            wasGreen = green;
+            if (IsKeyPressed(KEY_Q)) golfClub = 1 - golfClub;
+            bool ready = !golfMoving && !golfHoled && !pl.finished;
+            if (ready && IsKeyPressed(KEY_SPACE)) { golfCharging = true; golfCharge = 0; }
+            if (golfCharging) golfCharge = fminf(1.0f, golfCharge + frame * 0.75f);
+            if (golfCharging && IsKeyReleased(KEY_SPACE) && ready) {
+                golfCharging = false;
+                float loft = golfClub == 0 ? 28 * DEG2RAD : 0, speed = (golfClub == 0 ? 42.0f : 9.0f) * fmaxf(golfCharge, 0.03f);
+                golfVel = {sinf(golfAimYaw) * cosf(loft) * speed, sinf(loft) * speed, cosf(golfAimYaw) * cosf(loft) * speed};
+                golfRest = golfBall;
+                golfMoving = true;
+                golfFlight = 0;
+                golfStrokes[golfHole]++;
+                golfSwing = 1;
+                sfx::Play(sfx::STEP, 0.9f, golfClub == 0 ? 2.4f : 3.0f);
+            }
+            jumpHeld = false;
+        }
         if (alive && IsKeyPressed(KEY_SPACE)) pl.jumpBuf = 0.12f;
-        if (alive && IsKeyPressed(KEY_R)) Die();
+        if (alive && IsKeyPressed(KEY_R)) { if (pl.level == SKI) FullReset(); else Die(); }   // R restarts a ski run
         if (!menuOpen && pl.finished && IsKeyPressed(KEY_ENTER)) FullReset();
         if (!menuOpen && pl.level >= 0 && IsKeyPressed(KEY_L)) GoToLobby();
 
@@ -3102,6 +3513,8 @@ int main(int argc, char** argv) {
         if (presence.Ready()) {
             std::string details = pl.level < 0 ? "In the lobby"
                                 : pl.level == OPEN_WORLD ? "Running the open world"
+                                : pl.level == GOLF ? TextFormat("Golf: hole %d of 3", golfHole + 1)
+                                : pl.level == SKI && !pl.finished ? "Skiing downhill"
                                 : pl.finished ? TextFormat("Finished %s", levels[pl.level].name)
                                 : TextFormat("%s: stage %d of %d", levels[pl.level].name, pl.checkpoint, levels[pl.level].stages);
             std::string state = "Playing solo", party, secret;
@@ -3154,13 +3567,13 @@ int main(int argc, char** argv) {
         }
         if (!pl.finished && pl.level >= 0) pl.time += frame;
         if (pl.level < 0 && pl.dead <= 0 && !menuOpen)   // walk into a portal to start a level
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < NUM_LEVELS; i++) {
                 Vector3 c = Vector3Add(levels[i].portal, {0, 0.6f + PORTAL_HALF.y, 0});
                 if (Overlap(pl.pos, pl.half, c, PORTAL_HALF)) { StartLevel(i); sfx::Play(sfx::CHECKPOINT, 0.6f, 0.8f); break; }
             }
         {   // record this run; keep it if it beats the best
             static bool wasFinished = false;
-            if (!pl.finished && pl.level >= 0 && pl.level < 3)
+            if (!pl.finished && HasGhost(pl.level))
                 while (ghostRec.size() <= (size_t)(pl.time / GHOST_DT) && ghostRec.size() < 200000) ghostRec.push_back({MyPose(), pl.dead > 0, pl.checkpoint});
             if (pl.finished && !wasFinished && !ghostRec.empty() && (GhostBestTime() <= 0 || pl.time < GhostBestTime())) {
                 newBest = true;
@@ -3173,7 +3586,8 @@ int main(int argc, char** argv) {
         toastTimer -= frame;
         if (pl.tumble > 0) { pl.tumble -= frame; pl.tumbleAngle += 13 * frame; } else pl.tumbleAngle = 0;
 
-        if (shiftLock) pl.facing = camYaw;
+        if (pl.level == SKI || pl.level == GOLF) {}   // these modes set the facing themselves
+        else if (shiftLock) pl.facing = camYaw;
         else if (Vector3Length(wish) > 0) {
             float target = atan2f(wish.x, wish.z);
             float diff = atan2f(sinf(target - pl.facing), cosf(target - pl.facing));
@@ -3184,7 +3598,8 @@ int main(int argc, char** argv) {
             float target = atan2f(pl.vel.x, pl.vel.z);
             pl.facing += atan2f(sinf(target - pl.facing), cosf(target - pl.facing)) * fminf(1.0f, 10.0f * frame);
         }
-        if (pl.grounded && hs > 0.3f) pl.walk += fminf(hs, 13.0f) * frame * 1.75f;   // legs top out at a sprint
+        if (pl.grounded && hs > 0.3f && pl.level != SKI) pl.walk += fminf(hs, 13.0f) * frame * 1.75f;   // legs top out at a sprint
+        golfSwing = fmaxf(0.0f, golfSwing - frame * 1.6f);
 
         remoteViews.clear();
         if (client) {
@@ -3219,15 +3634,16 @@ int main(int argc, char** argv) {
         Vector3 target = Vector3Add(pl.pos, {0, 0.6f, 0});
         if (shiftLock) target = Vector3Add(target, Vector3Scale(right, 0.9f));
         Vector3 back = {-fwd.x * cosf(camPitch), sinf(camPitch), -fwd.z * cosf(camPitch)};
-        speedFx += (Clamp((pl.level == OPEN_WORLD ? Vector3Length(pl.vel) - 14 : 0) / 45, 0, 1) - speedFx) * fminf(1.0f, frame * 4);
+        speedFx += (Clamp((pl.level == OPEN_WORLD || pl.level == SKI ? Vector3Length(pl.vel) - 14 : 0) / 45, 0, 1) - speedFx) * fminf(1.0f, frame * 4);
+        if (pl.level == GOLF && golfMoving) { target = Vector3Add(golfBall, {0, 0.6f, 0}); back = Vector3Scale(back, 1.6f); }
         float camD = camDist + speedFx * 3;
         float frac = RayFraction(target, Vector3Add(target, Vector3Scale(back, camD)));
         float dist = fmaxf(0.4f, frac * camD - (frac < 1 ? 0.3f : 0));
         cam.target = target;
         cam.position = Vector3Add(target, Vector3Scale(back, dist));
         cam.fovy = cfg.fov + speedFx * 26;
-        if (pl.level == OPEN_WORLD) {   // keep the camera above the ground
-            float th = OwHeight(cam.position.x, cam.position.z) + 0.8f;
+        if (pl.level == OPEN_WORLD || pl.level == SKI || pl.level == GOLF) {   // keep the camera above the ground
+            float th = GroundHeight(pl.level, cam.position.x, cam.position.z) + 0.8f;
             if (cam.position.y < th) cam.position.y = th;
         }
         bool firstPerson = dist < 1.0f;
@@ -3298,7 +3714,7 @@ int main(int argc, char** argv) {
         DrawVolcanoSmoke();
         EndBlendMode();
         rlEnableDepthMask();
-        if (showGhost && !pl.finished && pl.level >= 0 && GhostBest().size() > 1) {   // the best run, replayed at the same run time
+        if (showGhost && !pl.finished && HasGhost(pl.level) && GhostBest().size() > 1) {   // the best run, replayed at the same run time
             float ft = pl.time / GHOST_DT;
             size_t i = std::min((size_t)ft, GhostBest().size() - 2);
             float k = Clamp(ft - i, 0, 1);
@@ -3434,8 +3850,8 @@ int main(int argc, char** argv) {
             Text(rv.name.c_str(), sp2.x, sp2.y, 20, WHITE, true);
         }
 
-        float hudH = pl.level < 0 || pl.level == OPEN_WORLD ? -10 : GhostBestTime() > 0 ? 118 : 92;
-        if (pl.level >= 0 && pl.level != OPEN_WORLD) {   // run timer, deaths and best time
+        float hudH = pl.level < 0 || pl.level == OPEN_WORLD || pl.level == GOLF ? -10 : GhostBestTime() > 0 ? 118 : 92;
+        if (pl.level >= 0 && pl.level != OPEN_WORLD && pl.level != GOLF) {   // run timer, deaths and best time
             DrawRectangleRounded({16, 16, 210, hudH}, 0.25f, 10, Fade(BLACK, 0.4f));
             Text(TextFormat("%d:%05.2f", mins, secs), 30, 24, 40, WHITE);
             Text(TextFormat("Deaths  %d", pl.deaths), 30, 72, 22, {255, 220, 220, 255});
@@ -3459,6 +3875,32 @@ int main(int argc, char** argv) {
             Text(TextFormat("Orbs  %d", owOrbs), 30, 58, 24, {150, 225, 255, 255});
             if (owPopupTimer > 0) Text(owPopup, sw / 2.0f, 110, 36, Fade({140, 230, 255, 255}, fminf(1.0f, owPopupTimer * 2)), true);
             if (showHelp) Text("Ctrl or E  dive", sw / 2.0f, shh - 30.0f, 20, Fade(WHITE, 0.7f), true);
+        } else if (pl.level == SKI) {   // speed and gates
+            float sp = Vector3Length(pl.vel) * 3.6f;
+            DrawRectangleRounded({bx - 16, 14, bw + 32, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
+            Text(TextFormat("%d km/h", (int)sp), sw / 2.0f, 16, 36, WHITE, true);
+            Text(TextFormat("Gates  %d / %d", gatesPassed, (int)gates.size()), sw / 2.0f, 54, 22, {200, 225, 255, 255}, true);
+            if (owPopupTimer > 0) Text(owPopup, sw / 2.0f, 110, 34, Fade({255, 150, 130, 255}, fminf(1.0f, owPopupTimer * 2)), true);
+            if (showHelp) Text("A/D  steer    S  brake    W  skate    Space  jump", sw / 2.0f, shh - 30.0f, 20, Fade(WHITE, 0.75f), true);
+        } else if (pl.level == GOLF) {   // hole, par, strokes, club, power, scorecard
+            GolfHole& g = golfHoles[golfHole];
+            DrawRectangleRounded({bx - 46, 14, bw + 92, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
+            Text(TextFormat("Hole %d / 3     Par %d", golfHole + 1, g.par), sw / 2.0f, 18, 30, WHITE, true);
+            Text(TextFormat("Strokes  %d", golfStrokes[golfHole]), sw / 2.0f, 54, 22, {200, 255, 200, 255}, true);
+            DrawRectangleRounded({16, 16, 250, 118}, 0.2f, 10, Fade(BLACK, 0.4f));
+            Text(golfClub == 0 ? "Driver" : "Putter", 30, 24, 30, {170, 255, 120, 255});
+            Text("Q  change club", 30, 58, 18, LIGHTGRAY);
+            int total = 0, par = 0;
+            for (int i = 0; i <= golfHole; i++) { total += golfStrokes[i]; par += golfHoles[i].par; }
+            Text(TextFormat("Total %d  (par %d)", total, par), 30, 88, 22, WHITE);
+            if (golfCharging) {
+                float pw = 360, px = sw / 2.0f - pw / 2, py = shh - 90.0f;
+                DrawRectangleRounded({px - 6, py - 6, pw + 12, 32}, 0.4f, 8, Fade(BLACK, 0.5f));
+                Color pc = golfCharge < 0.5f ? Color{120, 230, 120, 255} : golfCharge < 0.85f ? Color{250, 210, 70, 255} : Color{250, 90, 70, 255};
+                DrawRectangleRounded({px, py, pw * golfCharge, 20}, 0.5f, 8, pc);
+                Text("Power", sw / 2.0f, py - 30, 20, WHITE, true);
+            }
+            if (showHelp) Text("A/D  aim    hold Space  power, let go  swing    Q  club", sw / 2.0f, shh - 30.0f, 20, Fade(WHITE, 0.75f), true);
         } else if (pl.level >= 0) {
             DrawRectangleRounded({bx - 16, 14, bw + 32, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
             Text(TextFormat("%s   stage %d / %d", levels[pl.level].name, stage, stages), sw / 2.0f, 20, 28, WHITE, true);
@@ -3471,13 +3913,15 @@ int main(int argc, char** argv) {
             Text("Lobby", sw / 2.0f, 18, 30, WHITE, true);
             Text("Walk into a portal to pick a level", sw / 2.0f, 54, 20, LIGHTGRAY, true);
             Vector3 camF2 = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < NUM_LEVELS; i++) {
                 Vector3 at = Vector3Add(levels[i].portal, {0, 6.7f, 0});
                 if (Vector3DotProduct(Vector3Subtract(at, cam.position), camF2) <= 0) continue;
                 Vector2 sp3 = GetWorldToScreenEx(at, cam, sw, shh);
-                Text(levels[i].name, sp3.x, sp3.y - 30, 34, levels[i].color, true);
-                if (i == OPEN_WORLD) Text("Run fast, land smooth", sp3.x, sp3.y + 8, 20, WHITE, true);
-                if (i < 3 && ghostTimes[i] > 0) Text(TextFormat("Best %d:%05.2f", (int)ghostTimes[i] / 60, fmodf(ghostTimes[i], 60)), sp3.x, sp3.y + 8, 20, WHITE, true);
+                Text(levels[i].name, sp3.x, sp3.y - 30, 30, levels[i].color, true);
+                if (i == OPEN_WORLD) Text("Run fast", sp3.x, sp3.y + 8, 20, WHITE, true);
+                if (i == GOLF) Text("3 holes", sp3.x, sp3.y + 8, 20, WHITE, true);
+                if (i == SKI && ghostTimes[i] <= 0) Text("Downhill", sp3.x, sp3.y + 8, 20, WHITE, true);
+                if (HasGhost(i) && ghostTimes[i] > 0) Text(TextFormat("Best %d:%05.2f", (int)ghostTimes[i] / 60, fmodf(ghostTimes[i], 60)), sp3.x, sp3.y + 8, 20, WHITE, true);
             }
         }
 
@@ -3498,7 +3942,8 @@ int main(int argc, char** argv) {
                 Color c = rows[i].me ? Color{255, 230, 120, 255} : WHITE;
                 Text(rows[i].name.c_str(), lx + 14, y, 19, c);
                 int lv = rows[i].level;
-                const char* rt = lv < 0 ? "Lobby" : lv == OPEN_WORLD ? "Open world"
+                const char* rt = lv < 0 ? "Lobby" : lv == OPEN_WORLD ? "Open world" : lv == GOLF ? "Golf"
+                               : lv == SKI && !rows[i].fin ? "Skiing"
                                : rows[i].fin ? TextFormat("%s %d:%05.2f", levels[lv].name, (int)(rows[i].time / 60), fmodf(rows[i].time, 60))
                                : TextFormat("%s %d/%d", levels[lv].name, rows[i].stage, levels[lv].stages);
                 Text(rt, lx + lw - 14 - MeasureTextEx(font, rt, 19, 1).x, y, 19, c);
@@ -3534,10 +3979,17 @@ int main(int argc, char** argv) {
         if (pl.finished && !menuOpen) {
             float w = 520, h = 270, x = sw / 2.0f - w / 2, y = shh / 2.0f - h / 2;
             DrawRectangleRounded({x, y, w, h}, 0.15f, 10, Fade(BLACK, 0.7f));
-            Text(TextFormat("You beat %s!", levels[std::max(pl.level, 0)].name), sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
+            if (pl.level == GOLF) {
+                int total = golfStrokes[0] + golfStrokes[1] + golfStrokes[2], par = golfHoles[0].par + golfHoles[1].par + golfHoles[2].par;
+                Text("Course complete!", sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
+                Text(TextFormat("Strokes %d   (par %d)", total, par), sw / 2.0f, y + 110, 28, WHITE, true);
+                Text(TextFormat("%d  -  %d  -  %d", golfStrokes[0], golfStrokes[1], golfStrokes[2]), sw / 2.0f, y + 155, 26, {200, 255, 200, 255}, true);
+            } else {
+            Text(pl.level == SKI ? "Run complete!" : TextFormat("You beat %s!", levels[std::max(pl.level, 0)].name), sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
             Text(TextFormat("Time %d:%05.2f      Deaths %d", mins, secs, pl.deaths), sw / 2.0f, y + 110, 28, WHITE, true);
             if (newBest) Text("New personal best!", sw / 2.0f, y + 155, 28, {120, 220, 255, 255}, true);
             else Text(TextFormat("Best %d:%05.2f", (int)GhostBestTime() / 60, fmodf(GhostBestTime(), 60)), sw / 2.0f, y + 155, 26, {150, 215, 255, 255}, true);
+            }
             Text("Enter  play again        L  back to lobby", sw / 2.0f, y + 205, 24, LIGHTGRAY, true);
         }
 

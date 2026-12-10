@@ -20,6 +20,11 @@ push crates, ride conveyor belts and race your friends to the golden finish.
     speed. Slopes speed you up, crests launch you, landing smoothly along a downslope
     adds speed (chain them for combos) while hard flat landings cost it, diving (Ctrl or
     E) drops you fast, and glowing orbs give a burst of speed
+  - **Golf**: three holes on a floating island. Aim with A/D, hold Space for power and let
+    go to swing, Q switches between driver and putter (the putter is picked on the green).
+    The ball flies, bounces and rolls, slower in the rough; the lava costs a stroke
+  - **Ski**: a downhill run through slalom gates and over jumps. A/D carve, S snowplows,
+    W skates, Space jumps; a missed gate adds 2 seconds. Best time and ghost are saved
 - Snappy obby-style movement, flings, and a character that falls apart when you die
 - A realistic human player model, bent at its joints every frame to walk, run, jump and
   tumble, with procedural skin, T-shirt, jeans, sneakers, hair and a face; it breaks
