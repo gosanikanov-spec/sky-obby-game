@@ -16,6 +16,10 @@ push crates, ride conveyor belts and race your friends to the golden finish.
   - **Hard**: tiny stones and long jumps, fast movers, a spinner between narrow beams,
     falling tiles, a pendulum gauntlet, a fast conveyor and tiny stones to the finish
     (7 stages)
+  - **Open World**: a huge landscape of rolling hills, forests and lava rivers built for
+    speed. Slopes speed you up, crests launch you, landing smoothly along a downslope
+    adds speed (chain them for combos) while hard flat landings cost it, diving (Ctrl or
+    E) drops you fast, and glowing orbs give a burst of speed
 - Snappy obby-style movement, flings, and a character that falls apart when you die
 - A realistic human player model, bent at its joints every frame to walk, run, jump and
   tumble, with procedural skin, T-shirt, jeans, sneakers, hair and a face; it breaks
@@ -49,6 +53,7 @@ push crates, ride conveyor belts and race your friends to the golden finish.
 | R | Reset to checkpoint |
 | G | Show or hide the best-run ghost |
 | L | Back to the lobby |
+| Ctrl or E | Dive (open world, in the air) |
 | Esc | Menu: settings, online, Discord, admin |
 
 ## Playing together

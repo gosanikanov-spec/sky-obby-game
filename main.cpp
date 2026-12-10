@@ -70,7 +70,7 @@ static const float SHADOW_HALF = 36.0f;
 enum Kind { NORMAL, BOUNCE, FALLING, CONVEYOR, CHECKPOINT, GOAL, WALL, KILL };
 enum Pattern {
     P_CONCRETE = 0, P_LAVA = 1, P_NEON = 2, P_SKY = 3, P_CLOUD = 4, P_PLASTIC = 5, P_SKIN = 6, P_FABRIC = 7,
-    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22, P_VOLCANO = 23, P_SMOKE = 24, P_PORTAL = 25
+    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22, P_VOLCANO = 23, P_SMOKE = 24, P_PORTAL = 25, P_TERRAIN = 26, P_LEAVES = 27
 };
 
 struct Platform {
@@ -172,9 +172,11 @@ static void MoveAxis(Vector3& pos, Vector3 half, int axis, float d, int skipSrc,
 
 // The lobby and three levels share one world, side by side.
 struct Level { const char* name; int startPlat; int stages; Color color; Vector3 portal; };
-static Level levels[3] = {{"Easy", 0, 5, {80, 230, 120, 255}, {8, 0, -42}},     // +x is on your left as you face the courses
-                          {"Medium", 0, 8, {255, 190, 60, 255}, {0, 0, -42}},
-                          {"Hard", 0, 7, {255, 80, 60, 255}, {-8, 0, -42}}};
+static const int OPEN_WORLD = 3;
+static Level levels[4] = {{"Easy", 0, 5, {80, 230, 120, 255}, {12, 0, -42}},     // +x is on your left as you face the courses
+                          {"Medium", 0, 8, {255, 190, 60, 255}, {4, 0, -42}},
+                          {"Hard", 0, 7, {255, 80, 60, 255}, {-4, 0, -42}},
+                          {"Open World", 0, 0, {80, 200, 255, 255}, {-12, 0, -42}}};
 static int lobbyPlat = 0, buildLevel = -1;
 static const Vector3 PORTAL_HALF = {1.4f, 1.9f, 0.45f};
 
@@ -350,7 +352,7 @@ static void BuildHard() {
 
 // The lobby: a grassy plaza with a portal to each level.
 static void BuildLobby() {
-    lobbyPlat = Add(0, 0, -52, 26, 1.2f, 22, NORMAL, C_MOSS, P_MOSSY);
+    lobbyPlat = Add(0, 0, -52, 36, 1.2f, 22, NORMAL, C_MOSS, P_MOSSY);
     for (auto& l : levels) {   // portal frames: two pillars and a lintel
         Vector3 c = l.portal;
         Add(c.x - 1.85f, 5.0f, c.z, 0.7f, 5.0f, 0.7f, WALL, {150, 146, 138, 255});
@@ -414,6 +416,46 @@ static void Die() {
     }
 }
 
+// ---------- open world state (its movement is further down) ----------
+static float Fbm3(Vector3 p, int oct, int seed);
+static float Ridged3(Vector3 p, int oct, int seed);
+static const float OW_CZ = 1300, OW_HALF = 600;        // centre (z) and half-size of the open world
+static const float OW_RUN = 13, OW_ACCEL = 34, OW_MAX = 75, OW_DRAG = 0.0009f, OW_G = 50;   // floatier than the obby
+
+static float OwHeight(float x, float z) {
+    float u = x, v = z - OW_CZ;
+    float hills = (Fbm3({u * 0.0035f, 0, v * 0.0035f}, 4, 3) - 0.47f) * 150;
+    float dunes = (Fbm3({u * 0.013f + 5, 0, v * 0.013f}, 3, 9) - 0.47f) * 26;
+    float ridge = Ridged3({u * 0.006f, 0, v * 0.006f}, 3, 21) * 26;
+    float h = 32 + hills + dunes + ridge;
+    float river = fabsf(Fbm3({u * 0.003f + 11, 0, v * 0.003f + 3}, 3, 33) - 0.47f);
+    float carve = Clamp((0.065f - river) / 0.04f, 0, 1);
+    carve = carve * carve * (3 - 2 * carve);
+    h = h + (-30 - h) * carve;                                   // lava rivers cut through
+    float edge = fmaxf(fabsf(u), fabsf(v)) - (OW_HALF - 60);
+    float drop = Clamp(edge / 50, 0, 1);
+    return h + (-30 - h) * drop * drop;                          // the land falls away at the edges
+}
+static Vector3 OwNormal(float x, float z) {
+    const float e = 0.6f;
+    float dx = OwHeight(x + e, z) - OwHeight(x - e, z), dz = OwHeight(x, z + e) - OwHeight(x, z - e);
+    return Vector3Normalize({-dx, 2 * e, -dz});
+}
+
+struct Tree { Vector3 base; float h, r; Color leaves; };   // a pine: trunk radius r
+struct Boulder { Vector3 pos; float r; int model; float yaw; };
+static std::vector<Tree> trees;
+static std::vector<Boulder> boulders;
+struct Orb { Vector3 pos; float respawn; };
+static std::vector<Orb> orbs;
+static Vector3 owStart = {0, 40, OW_CZ - 480};
+static float owTopSpeed = 0, owPopupTimer = 0, owSafeTimer = 0;
+static int owOrbs = 0, owCombo = 0;
+static char owPopup[48] = "";
+static bool owDive = false;
+
+static void OwPopup(const char* t) { snprintf(owPopup, sizeof owPopup, "%s", t); owPopupTimer = 1.4f; }
+
 // ---------- best-run ghost ----------
 // The run is sampled every GHOST_DT seconds of run time; the fastest finished run is kept and replayed.
 struct GhostFrame { Pose pose; bool dead; int checkpoint; };
@@ -424,8 +466,8 @@ static bool splitAhead = false;
 static std::vector<GhostFrame> ghostRec, ghostBests[3], ghostNone;
 static float ghostTimes[3] = {0, 0, 0}, ghostTimeNone = 0;
 // the best run of the level being played (empty in the lobby)
-static std::vector<GhostFrame>& GhostBest() { return pl.level >= 0 ? ghostBests[pl.level] : ghostNone; }
-static float& GhostBestTime() { return pl.level >= 0 ? ghostTimes[pl.level] : (ghostTimeNone = 0); }
+static std::vector<GhostFrame>& GhostBest() { return pl.level >= 0 && pl.level < 3 ? ghostBests[pl.level] : (ghostNone.clear(), ghostNone); }
+static float& GhostBestTime() { return pl.level >= 0 && pl.level < 3 ? ghostTimes[pl.level] : (ghostTimeNone = 0); }
 static bool showGhost = true, newBest = false;
 
 static void FullReset() {
@@ -435,7 +477,9 @@ static void FullReset() {
     for (auto& c : crates) { c.pos = c.spawn; c.vel = {0, 0, 0}; c.grounded = false; }
     pieces.clear();
     pl.checkpoint = 0;
-    pl.spawn = pl.level >= 0 ? SpawnOn(plats[levels[pl.level].startPlat]) : Vector3{0, 0.6f + pl.half.y + 0.01f, -58};
+    pl.spawn = pl.level == OPEN_WORLD ? owStart
+             : pl.level >= 0 ? SpawnOn(plats[levels[pl.level].startPlat]) : Vector3{0, 0.6f + pl.half.y + 0.01f, -58};
+    owCombo = 0;
     pl.facing = 0;
     pl.deaths = 0;
     pl.time = 0;
@@ -588,7 +632,147 @@ static void CollidePendulums() {
     }
 }
 
+// =====================================================================
+//                    OPEN WORLD: momentum running over terrain
+// =====================================================================
+// Rolling hills, ridges and lava rivers north of the volcano. Slopes speed you up or slow you
+// down, crests launch you, landing smoothly along a downslope gives speed and a hard flat landing
+// costs it, diving drops you fast, and glowing orbs give a burst of speed.
+static void StepOpenWorld(Vector3 wish, bool jumpHeld) {
+    bool input = wish.x != 0 || wish.z != 0;
+    Vector3 n = OwNormal(pl.pos.x, pl.pos.z);
+    Vector3 v = pl.vel;
+    if (pl.grounded) {
+        Vector3 gt = Vector3Subtract({0, -OW_G, 0}, Vector3Scale(n, -OW_G * n.y));   // gravity along the slope
+        float uphill = Vector3DotProduct(v, gt) < 0 ? 0.5f : 1.0f;                  // climbing costs less than descending gives
+        v = Vector3Add(v, Vector3Scale(gt, DT * uphill));
+        Vector3 wt = Vector3Subtract(wish, Vector3Scale(n, Vector3DotProduct(wish, n)));
+        float speed = Vector3Length(v);
+        if (input) {
+            if (speed < OW_RUN) v = Vector3Add(v, Vector3Scale(wt, OW_ACCEL * DT));
+            else {   // at speed, input steers rather than adds
+                Vector3 dir = Vector3Scale(v, 1.0f / speed);
+                Vector3 to = Vector3Normalize(wt);
+                float k = fminf(1.0f, 3.0f * DT);
+                v = Vector3Scale(Vector3Normalize(Vector3Lerp(dir, to, k)), speed);
+            }
+        } else if (n.y > 0.97f) {   // coasting to a stop on the flat
+            float drop = fminf(speed, 4.0f * DT);
+            if (speed > 0) v = Vector3Scale(v, (speed - drop) / speed);
+        }
+        if (pl.jumpBuf > 0 || jumpHeld) {
+            v.y = fmaxf(v.y, 0.0f) + JUMP * 0.95f;
+            pl.jumpBuf = 0;
+            pl.grounded = false;
+            Burst(Vector3Subtract(pl.pos, {0, pl.half.y, 0}), 6, {200, 196, 190, 255}, 2.5f, 1.5f, 0.05f, 0.35f, 0);
+            sfx::Play(sfx::JUMP, 0.55f, Rand(0.94f, 1.06f));
+        }
+    } else {
+        v.y -= OW_G * DT * (owDive ? 3.2f : 1.0f);
+        float hs = sqrtf(v.x * v.x + v.z * v.z);
+        if (input) {   // a little air control
+            if (hs < OW_RUN) { v.x += wish.x * 12 * DT; v.z += wish.z * 12 * DT; }
+            else {
+                float k = fminf(1.0f, 1.2f * DT);
+                Vector3 dir = {v.x / hs, 0, v.z / hs};
+                Vector3 nd = Vector3Normalize(Vector3Lerp(dir, wish, k));
+                v.x = nd.x * hs; v.z = nd.z * hs;
+            }
+        }
+    }
+    float speed = Vector3Length(v);
+    v = Vector3Scale(v, fmaxf(0.0f, 1.0f - OW_DRAG * speed * DT));   // air drag grows with speed
+    if (speed > OW_MAX) v = Vector3Scale(v, OW_MAX / speed);
+
+    pl.pos = Vector3Add(pl.pos, Vector3Scale(v, DT));
+    float h = OwHeight(pl.pos.x, pl.pos.z), feet = pl.pos.y - pl.half.y;
+    n = OwNormal(pl.pos.x, pl.pos.z);
+    if (pl.grounded) {
+        if (feet <= h + 0.06f) {   // still on the ground: stay on it, moving along it
+            pl.pos.y = h + pl.half.y;
+            float vn = Vector3DotProduct(v, n);
+            if (vn < 0) v = Vector3Subtract(v, Vector3Scale(n, vn));
+        } else pl.grounded = false;   // the ground fell away faster than gravity: launched off a crest
+    } else if (feet <= h) {
+        pl.pos.y = h + pl.half.y;
+        float vn = Vector3DotProduct(v, n);
+        Vector3 vt = Vector3Subtract(v, Vector3Scale(n, vn));
+        float in = Vector3Length(v), along = Vector3Length(vt);
+        Vector3 downhill = Vector3Subtract({0, -1, 0}, Vector3Scale(n, -n.y));
+        float down = Vector3Length(downhill) > 0.05f && along > 0.1f ? Vector3DotProduct(Vector3Normalize(vt), Vector3Normalize(downhill)) : 0;
+        if (-vn > 7) {
+            if (n.y < 0.985f && down > 0.45f && along > in * 0.7f) {   // matched the slope: keep the speed and add some
+                vt = Vector3Scale(Vector3Normalize(vt), along + -vn * 0.4f + 2);
+                owCombo++;
+                OwPopup(owCombo > 1 ? TextFormat("Perfect landing  x%d", owCombo) : "Perfect landing");
+                Burst(Vector3Subtract(pl.pos, {0, pl.half.y, 0}), 18, {120, 220, 255, 255}, 5, 3, 0.05f, 0.6f, 10, true);
+                sfx::Play(sfx::BOUNCE, 0.5f, 1.5f);
+            } else if (along < in * 0.55f) {   // hit the ground flat: lose speed
+                vt = Vector3Scale(vt, 0.7f);
+                owCombo = 0;
+                OwPopup("Hard landing");
+                sfx::Play(sfx::LAND, Clamp(-vn / 40, 0.35f, 1.0f), Rand(0.9f, 1.1f));
+            } else owCombo = 0;
+        }
+        v = vt;
+        pl.grounded = true;
+    }
+    pl.vel = v;
+    pl.groundVel = {0, 0, 0};
+    pl.groundSrc = -1;
+    owTopSpeed = fmaxf(owTopSpeed, Vector3Length(v));
+    pl.coyote = pl.grounded ? 0.08f : pl.coyote - DT;
+    pl.jumpBuf -= DT;
+
+    // remember solid ground to respawn on
+    owSafeTimer -= DT;
+    if (pl.grounded && owSafeTimer <= 0 && h > 4 && n.y > 0.85f) {
+        bool solid = true;   // only well away from cliffs and lava
+        for (int k = 0; k < 8 && solid; k++)
+            solid = OwHeight(pl.pos.x + cosf(k * PI / 4) * 10, pl.pos.z + sinf(k * PI / 4) * 10) > 3;
+        if (solid) pl.spawn = Vector3Add(pl.pos, {0, 0.3f, 0});
+        owSafeTimer = 0.5f;
+    }
+
+    for (auto& o : orbs) {   // boost orbs
+        if (o.respawn > 0) continue;
+        if (Vector3Distance(o.pos, pl.pos) < 2.4f) {
+            o.respawn = 25;
+            owOrbs++;
+            float hs = sqrtf(pl.vel.x * pl.vel.x + pl.vel.z * pl.vel.z);
+            Vector3 dir = hs > 1 ? Vector3{pl.vel.x / hs, 0, pl.vel.z / hs} : Vector3{sinf(pl.facing), 0, cosf(pl.facing)};
+            pl.vel = Vector3Add(pl.vel, Vector3Scale(dir, 10));
+            pl.vel.y = fmaxf(pl.vel.y, 4.0f);
+            Burst(o.pos, 30, {120, 230, 255, 255}, 6, 5, 0.06f, 0.8f, 6, true);
+            sfx::Play(sfx::CHECKPOINT, 0.5f, 1.6f);
+            OwPopup("Boost!");
+        }
+    }
+    // trees and boulders are solid: bump off them and lose some speed
+    auto Bump = [&](Vector3 away, float depth) {
+        pl.pos = Vector3Add(pl.pos, Vector3Scale(away, depth));
+        float into = Vector3DotProduct(pl.vel, away);
+        if (into < 0) {
+            pl.vel = Vector3Subtract(pl.vel, Vector3Scale(away, into * 1.3f));
+            if (into < -10) { pl.vel = Vector3Scale(pl.vel, 0.7f); owCombo = 0; OwPopup("Bonk!"); sfx::Play(sfx::LAND, 0.6f, 1.3f); }
+        }
+    };
+    for (auto& t : trees) {
+        float dx = pl.pos.x - t.base.x, dz = pl.pos.z - t.base.z, rr = t.r + 0.35f;
+        if (fabsf(dx) > rr || fabsf(dz) > rr || pl.pos.y - pl.half.y > t.base.y + t.h) continue;
+        float d = sqrtf(dx * dx + dz * dz);
+        if (d < rr && d > 1e-4f) Bump({dx / d, 0, dz / d}, rr - d);
+    }
+    for (auto& b : boulders) {
+        Vector3 d = Vector3Subtract(pl.pos, b.pos);
+        float rr = b.r + 0.5f, len = Vector3Length(d);
+        if (len < rr && len > 1e-4f) Bump(Vector3Scale(d, 1.0f / len), rr - len);
+    }
+    if (pl.pos.y < KILL_Y) Die();
+}
+
 static void StepPlayer(Vector3 wish, bool jumpHeld) {
+    if (pl.level == OPEN_WORLD) { StepOpenWorld(wish, jumpHeld); return; }
     bool control = pl.tumble <= 0;
     Vector3 ref = pl.grounded ? pl.groundVel : Vector3{0, 0, 0};
     float rx = pl.vel.x - ref.x, rz = pl.vel.z - ref.z;
@@ -696,6 +880,8 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
 }
 
 static void UpdateEffects(float dt) {
+    for (auto& o : orbs) if (o.respawn > 0) o.respawn -= dt;
+    owPopupTimer -= dt;
     // embers drifting up from the lava around the player
     static float emberAcc = 0;
     emberAcc += dt * (cfg.quality == 0 ? 12 : cfg.quality == 1 ? 25 : 45);
@@ -1090,6 +1276,26 @@ void main() {
         float edge = smoothstep(0.75, 1.0, max(abs(q.x), abs(q.y)));
         albedo = base * 0.05; rough = 0.3;
         emit = base * (0.35 + 1.6 * swirl * n + 1.6 * smoothstep(0.5, 0.0, r) + 2.0 * edge);
+    } else if (pattern == 27) {   // pine needles: dark, clumpy, light shining through at the edges
+        float f = fbm(fragPos * 1.8), g = fbm(fragPos * 7.0);
+        albedo = base * (0.45 + 0.7 * f) * (0.75 + 0.4 * g);
+        rough = 0.75; sss = 0.5; h = f * 0.6 + g * 0.4; bump = 0.05;
+    } else if (pattern == 26) {   // open-world ground: grass on gentle slopes, dirt, rock on steep ones, ash by the lava
+        vec3 wp = fragPos;
+        float slope = 1.0 - gn.y;
+        float f = fbm(wp * 0.04), g = fbm(wp * 0.35), k = fbm(wp * 2.5);
+        vec3 grass = vec3(0.1, 0.23, 0.04) * (0.5 + 0.9 * f) * (0.75 + 0.5 * k) * (0.8 + 0.4 * g);
+        grass = mix(grass, vec3(0.3, 0.28, 0.09) * (0.8 + 0.4 * k), smoothstep(0.55, 0.78, fbm(wp * 0.012)) * 0.8);   // dry meadows
+        grass *= 0.75 + 0.5 * smoothstep(0.3, 0.7, fbm(wp * 0.008 + 7.0));   // large light and dark patches
+        vec3 dirt = vec3(0.23, 0.16, 0.1) * (0.7 + 0.5 * g);
+        vec3 rock = vec3(0.3, 0.27, 0.24) * (0.6 + 0.5 * g) * (0.8 + 0.35 * fbm(vec3(wp.x * 0.4, wp.y * 3.0, wp.z * 0.4)));
+        float grassW = smoothstep(0.3, 0.16, slope + (f - 0.5) * 0.15);
+        float rockW = smoothstep(0.38, 0.6, slope + (g - 0.5) * 0.1);
+        float ash = smoothstep(3.0, -9.0, wp.y);
+        albedo = mix(mix(dirt, grass, grassW), rock, rockW);
+        albedo = mix(albedo, vec3(0.05, 0.04, 0.035) * (0.7 + 0.6 * k), ash);
+        emit = vec3(1.4, 0.18, 0.02) * ash * smoothstep(0.72, 0.85, 1.0 - abs(fbm(wp * 0.25) * 2.0 - 1.0)) * 0.6;
+        rough = mix(0.82, 0.92, rockW); h = g * 0.5 + k * 0.5; bump = 0.03;
     } else if (pattern == 2) {
         emit = base * 5.0 * (0.85 + 0.15 * sin(time * 5.0)); albedo = base * 0.2; rough = 0.3;
     } else if (pattern == 16) {
@@ -1260,6 +1466,7 @@ uniform sampler2D shadowTex;
 uniform mat4 lightVP;
 uniform vec3 sunDir;
 uniform int volOn;
+uniform float speedFx;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
 vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
 float vnoise(vec2 p) {
@@ -1279,7 +1486,14 @@ void main() {
         vec2 q = uv * res / 9.0 + vec2(0.0, time * 2.2);
         suv += (vec2(vnoise(q), vnoise(q + 17.0)) - 0.5) * 0.0045 * heat;
     }
-    vec3 c = texture(texture0, suv).rgb;
+    vec3 c;
+    if (speedFx > 0.01) {   // speed: the edges of the view streak toward the middle
+        vec2 dc = uv - 0.5;
+        float k = speedFx * 0.07 * smoothstep(0.12, 0.6, length(dc));
+        c = vec3(0.0);
+        for (int i = 0; i < 6; i++) c += texture(texture0, suv - dc * k * float(i) / 5.0).rgb;
+        c /= 6.0;
+    } else c = texture(texture0, suv).rgb;
     if (aoOn == 1) {
         float ao = 0.0;
         for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) ao += texture(aoTex, uv + vec2(x, y) * aoTexel * 1.5).r;
@@ -1597,6 +1811,78 @@ static Mesh MakeVolcano() {
     return m;
 }
 static Model volcano{};
+
+// The open world's ground, in square chunks so far ones can be skipped.
+struct TerrainChunk { Model model; Vector3 centre; };
+static std::vector<TerrainChunk> terrain;
+
+static void BuildOpenWorld() {
+    const int CH = 12, N = 33;   // 12 x 12 chunks of 32 x 32 quads
+    float size = OW_HALF * 2 / CH;
+    for (int cz = 0; cz < CH; cz++)
+        for (int cx = 0; cx < CH; cx++) {
+            float x0 = -OW_HALF + cx * size, z0 = OW_CZ - OW_HALF + cz * size;
+            Mesh m = {};
+            m.vertexCount = N * N;
+            m.triangleCount = (N - 1) * (N - 1) * 2;
+            m.vertices = (float*)MemAlloc(m.vertexCount * 3 * sizeof(float));
+            m.normals = (float*)MemAlloc(m.vertexCount * 3 * sizeof(float));
+            m.indices = (unsigned short*)MemAlloc(m.triangleCount * 3 * sizeof(unsigned short));
+            float step = size / (N - 1);
+            std::vector<float> hg((N + 2) * (N + 2));   // heights with a one-point border, each computed once
+            for (int j = 0; j < N + 2; j++)
+                for (int i = 0; i < N + 2; i++) hg[j * (N + 2) + i] = OwHeight(x0 + (i - 1) * step, z0 + (j - 1) * step);
+            for (int j = 0; j < N; j++)
+                for (int i = 0; i < N; i++) {
+                    auto Hg = [&](int a, int b) { return hg[(b + 1) * (N + 2) + (a + 1)]; };
+                    Vector3 nn = Vector3Normalize({Hg(i - 1, j) - Hg(i + 1, j), 2 * step, Hg(i, j - 1) - Hg(i, j + 1)});
+                    int k = (j * N + i) * 3;
+                    m.vertices[k] = x0 + i * step; m.vertices[k + 1] = Hg(i, j); m.vertices[k + 2] = z0 + j * step;
+                    m.normals[k] = nn.x; m.normals[k + 1] = nn.y; m.normals[k + 2] = nn.z;
+                }
+            int t = 0;
+            for (int j = 0; j < N - 1; j++)
+                for (int i = 0; i < N - 1; i++) {
+                    unsigned short a = (unsigned short)(j * N + i), b = (unsigned short)(a + 1), c = (unsigned short)(a + N), d = (unsigned short)(c + 1);
+                    unsigned short q[6] = {a, c, b, b, c, d};
+                    for (int e = 0; e < 6; e++) m.indices[t++] = q[e];
+                }
+            UploadMesh(&m, false);
+            terrain.push_back({LoadModelFromMesh(m), {x0 + size / 2, 0, z0 + size / 2}});
+            terrain.back().model.materials[0].shader = lit;
+        }
+    // start on gentle, high ground near the south edge
+    float best = -1e9f;
+    for (int i = 0; i < 400; i++) {
+        float x = Rand(-60, 60), z = OW_CZ - OW_HALF + Rand(90, 160);
+        float h = OwHeight(x, z), score = h * 0.2f + OwNormal(x, z).y * 40;
+        if (h > 8 && score > best) { best = score; owStart = {x, h + 1.0f, z}; }
+    }
+    for (int i = 0; i < 2600 && trees.size() < 1100; i++) {   // pines: forests where the forest noise is high, a few elsewhere
+        float x = Rand(-OW_HALF + 40, OW_HALF - 40), z = OW_CZ + Rand(-OW_HALF + 40, OW_HALF - 40);
+        float h = OwHeight(x, z);
+        Vector3 nn = OwNormal(x, z);
+        float forest = Fbm3({x * 0.008f, 0, z * 0.008f}, 3, 77);
+        if (h < 5 || nn.y < 0.86f || Rand(0, 1) > (forest > 0.52f ? 0.9f : 0.06f)) continue;
+        if (Vector2Distance({x, z}, {owStart.x, owStart.z}) < 25) continue;
+        float th = Rand(7, 14);
+        unsigned char g = (unsigned char)Rand(60, 95);
+        trees.push_back({{x, h - 0.3f, z}, th, th * 0.035f, {(unsigned char)(g * 0.45f), g, (unsigned char)(g * 0.4f), 255}});
+    }
+    for (int i = 0; i < 400 && boulders.size() < 140; i++) {   // boulders, half buried
+        float x = Rand(-OW_HALF + 40, OW_HALF - 40), z = OW_CZ + Rand(-OW_HALF + 40, OW_HALF - 40);
+        float h = OwHeight(x, z);
+        if (h < 4 || Vector2Distance({x, z}, {owStart.x, owStart.z}) < 25) continue;
+        float r = Rand(1.2f, 4.5f);
+        boulders.push_back({{x, h + r * 0.45f, z}, r, 4 + i % 2, Rand(0, 6.28f)});
+    }
+    for (int i = 0; i < 110; i++) {   // boost orbs over the land, not over lava
+        float x = Rand(-OW_HALF + 80, OW_HALF - 80), z = OW_CZ + Rand(-OW_HALF + 80, OW_HALF - 80);
+        float h = OwHeight(x, z);
+        if (h < 6) { i--; continue; }
+        orbs.push_back({{x, h + 2.2f, z}, 0});
+    }
+}
 static const Vector3 VOLCANO_POS = {165, -14, 470}, VOLCANO_SCALE = {200, 175, 200};
 
 struct GrassPatch { Model model; Vector3 pos; Color color; int level; };   // level: lowest quality that draws it
@@ -1614,6 +1900,7 @@ static void SetPassShader() {
     for (auto& r : rockModels) if (r.meshCount) r.materials[0].shader = s;
     for (auto& g : grassPatches) g.model.materials[0].shader = lit;
     if (volcano.meshCount) volcano.materials[0].shader = s;
+    for (auto& t : terrain) t.model.materials[0].shader = s;
 }
 
 static void DrawPart(Model& mdl, Matrix m, Vector3 size, Color c, int pattern, int isBox, float taper = 1.0f) {
@@ -2040,7 +2327,39 @@ static Pose MyPose() {
 }
 
 static void DrawScene(bool withCharacter) {
-    Box({0, -12, 100}, {800, 1, 800}, WHITE, 0, P_LAVA);
+    Box({0, -12, 700}, {2600, 1, 2600}, WHITE, 0, P_LAVA);
+    for (auto& t : terrain) {   // the open world's ground: near chunks only for shadows, nothing far away
+        float d = Vector2Distance({t.centre.x, t.centre.z}, {pl.pos.x, pl.pos.z});
+        if (d > (depthPass ? 110.0f : 650.0f)) continue;
+        DrawPart(t.model, MatrixIdentity(), {1, 1, 1}, {255, 255, 255, 255}, P_TERRAIN, 0);
+    }
+    for (auto& t : trees) {   // pines: a trunk and three tapering tiers of needles
+        float d = Vector2Distance({t.base.x, t.base.z}, {pl.pos.x, pl.pos.z});
+        if (d > (depthPass ? 60.0f : 260.0f)) continue;
+        Vector3 top = Vector3Add(t.base, {0, t.h, 0});
+        Capsule(t.base, Vector3Add(t.base, {0, t.h * 0.45f, 0}), t.r, t.r * 0.7f, {92, 64, 44, 255}, P_WOOD);
+        for (int k = 0; k < 3; k++) {
+            float y0 = t.h * (0.22f + k * 0.24f), y1 = fminf(t.h, y0 + t.h * (0.48f - k * 0.08f));
+            float rad = t.h * (0.27f - k * 0.06f);
+            Vector3 a = Vector3Add(t.base, {0, y0, 0}), b = Vector3Add(t.base, {0, y1, 0});
+            Matrix m = MatrixMultiply(MatrixScale(rad, y1 - y0, rad), MatrixTranslate((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2));
+            DrawPart(tube, m, {rad, y1 - y0, rad}, t.leaves, P_LEAVES, 0, 0.04f);
+        }
+        (void)top;
+    }
+    for (auto& b : boulders) {
+        float d = Vector2Distance({b.pos.x, b.pos.z}, {pl.pos.x, pl.pos.z});
+        if (d > (depthPass ? 60.0f : 320.0f)) continue;
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(b.r, b.r * 0.8f, b.r), MatrixRotateY(b.yaw)), MatrixTranslate(b.pos.x, b.pos.y, b.pos.z));
+        DrawPart(rockModels[b.model], m, {b.r, b.r, b.r}, {104, 96, 88, 255}, P_CLIFF, 0);
+    }
+    if (!depthPass)
+        for (auto& o : orbs) {
+            if (o.respawn > 0 || Vector3Distance(o.pos, pl.pos) > 350) continue;
+            float bob = sinf(worldTime * 2 + o.pos.x) * 0.25f, pulse = 0.85f + 0.15f * sinf(worldTime * 5 + o.pos.z);
+            Ellipsoid(Vector3Add(o.pos, {0, bob, 0}), {0.6f, 0.6f, 0.6f}, {(unsigned char)(170 * pulse), 240, 255, 255}, P_GLOW);
+            Ellipsoid(Vector3Add(o.pos, {0, bob, 0}), {1.1f, 1.1f, 1.1f}, {40, 110, 170, 255}, P_GLOW);
+        }
     if (!depthPass && volcano.meshCount) {
         Matrix m = MatrixMultiply(MatrixScale(VOLCANO_SCALE.x, VOLCANO_SCALE.y, VOLCANO_SCALE.z), MatrixTranslate(VOLCANO_POS.x, VOLCANO_POS.y, VOLCANO_POS.z));
         DrawPart(volcano, m, {1, 1, 1}, {96, 82, 74, 255}, P_VOLCANO, 0);
@@ -2175,7 +2494,7 @@ static net::PlayerState MyState() {
     s.facing = pl.facing; s.walk = pl.walk; s.vy = pl.vel.y;
     s.amt = fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK);
     s.tumbleAngle = pl.tumbleAngle; s.tax = pl.tumbleAxis.x; s.taz = pl.tumbleAxis.z;
-    s.flags = (pl.grounded ? 1 : 0) | (pl.tumble > 0 ? 2 : 0) | (pl.dead > 0 ? 4 : 0) | (pl.finished ? 8 : 0) | (((pl.level + 1) & 3) << 4);
+    s.flags = (pl.grounded ? 1 : 0) | (pl.tumble > 0 ? 2 : 0) | (pl.dead > 0 ? 4 : 0) | (pl.finished ? 8 : 0) | (((pl.level + 1) & 7) << 4);
     s.checkpoint = (uint8_t)pl.checkpoint;
     s.deaths = (uint16_t)pl.deaths;
     s.time = pl.time;
@@ -2210,7 +2529,7 @@ static std::string GhostPath(int level) {
 }
 
 static void SaveGhost() {
-    if (pl.level < 0) return;
+    if (pl.level < 0 || pl.level > 2) return;
     FILE* f = fopen(GhostPath(pl.level).c_str(), "wb");
     if (!f) return;
     uint32_t n = (uint32_t)GhostBest().size();
@@ -2469,6 +2788,11 @@ static void BuildScenery() {
     for (int i = 0; i < 6; i++) rockModels[i] = LoadModelFromMesh(MakeRock(11 + i * 101, i == 3, i < 3 ? 5 : 4));
     volcano = LoadModelFromMesh(MakeVolcano());
     volcano.materials[0].shader = lit;
+    BuildOpenWorld();
+    for (int i = 0; i < 16; i++) {   // floating rocks high over the open world
+        float sz = Rand(8, 22);
+        scenery.push_back({{Rand(-450, 450), Rand(90, 160), OW_CZ + Rand(-450, 450)}, {sz, sz * Rand(1.4f, 2.4f), sz * Rand(0.7f, 1.0f)}, Rand(0, 6.28f), 3, Color{100, 88, 78, 255}});
+    }
     SetRandomSeed(7);
     const Color cliff = {100, 88, 78, 255}, dark = {72, 66, 62, 255};
     for (int i = 0; i < 26; i++) {   // spires: far ones tall, near ones shorter
@@ -2609,6 +2933,7 @@ int main(int argc, char** argv) {
     int lInvVP = GetShaderLocation(comp, "invVP"), lCamPos = GetShaderLocation(comp, "camPos");
     int lShadowTex = GetShaderLocation(comp, "shadowTex"), lLightVPc = GetShaderLocation(comp, "lightVP");
     int lSunDir = GetShaderLocation(comp, "sunDir"), lVolOn = GetShaderLocation(comp, "volOn");
+    int lSpeedFx = GetShaderLocation(comp, "speedFx");
 
     ShadowMap shadow;
     int shadowSetting = -1;
@@ -2647,6 +2972,7 @@ int main(int argc, char** argv) {
     cam.up = {0, 1, 0};
     cam.projection = CAMERA_PERSPECTIVE;
     float camYaw = 0, camPitch = 0.3f, camDist = 9;
+    float speedFx = 0;   // 0..1: how fast it feels (wider view, blur at the edges, wind)
     bool shiftLock = false, shiftBeforeMenu = false, showHelp = true, menuOpen = false, quit = false;
     int menuPage = 0;   // 0 settings, 1 online
     std::string nameEdit = cfg.name, joinEdit = cfg.lastJoin, serverEdit = cfg.serverName, discordEdit = cfg.discordAppId, announceEdit;
@@ -2737,6 +3063,7 @@ int main(int argc, char** argv) {
         bool alive = pl.dead <= 0 && !pl.finished && !menuOpen;
         if (!alive) wish = {0, 0, 0};
         bool jumpHeld = alive && IsKeyDown(KEY_SPACE);
+        owDive = alive && pl.level == OPEN_WORLD && !pl.grounded && (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_E));
         if (alive && IsKeyPressed(KEY_SPACE)) pl.jumpBuf = 0.12f;
         if (alive && IsKeyPressed(KEY_R)) Die();
         if (!menuOpen && pl.finished && IsKeyPressed(KEY_ENTER)) FullReset();
@@ -2774,6 +3101,7 @@ int main(int argc, char** argv) {
         if (!presence.joinRequest.empty()) { std::string j = presence.joinRequest; presence.joinRequest.clear(); StartJoin(j); joinEdit = j; }
         if (presence.Ready()) {
             std::string details = pl.level < 0 ? "In the lobby"
+                                : pl.level == OPEN_WORLD ? "Running the open world"
                                 : pl.finished ? TextFormat("Finished %s", levels[pl.level].name)
                                 : TextFormat("%s: stage %d of %d", levels[pl.level].name, pl.checkpoint, levels[pl.level].stages);
             std::string state = "Playing solo", party, secret;
@@ -2822,17 +3150,17 @@ int main(int argc, char** argv) {
             }
             lastStep = st;
             float above = pl.pos.y + 11.5f;
-            sfx::UpdateAmbience(Clamp(1.0f - above / 40.0f, 0.2f, 1.0f) * 0.5f, 0.1f + Clamp(above / 25.0f, 0.0f, 1.0f) * 0.18f);
+            sfx::UpdateAmbience(Clamp(1.0f - above / 40.0f, 0.2f, 1.0f) * 0.5f, 0.1f + Clamp(above / 25.0f, 0.0f, 1.0f) * 0.18f + speedFx * 0.5f);
         }
         if (!pl.finished && pl.level >= 0) pl.time += frame;
         if (pl.level < 0 && pl.dead <= 0 && !menuOpen)   // walk into a portal to start a level
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < 4; i++) {
                 Vector3 c = Vector3Add(levels[i].portal, {0, 0.6f + PORTAL_HALF.y, 0});
                 if (Overlap(pl.pos, pl.half, c, PORTAL_HALF)) { StartLevel(i); sfx::Play(sfx::CHECKPOINT, 0.6f, 0.8f); break; }
             }
         {   // record this run; keep it if it beats the best
             static bool wasFinished = false;
-            if (!pl.finished && pl.level >= 0)
+            if (!pl.finished && pl.level >= 0 && pl.level < 3)
                 while (ghostRec.size() <= (size_t)(pl.time / GHOST_DT) && ghostRec.size() < 200000) ghostRec.push_back({MyPose(), pl.dead > 0, pl.checkpoint});
             if (pl.finished && !wasFinished && !ghostRec.empty() && (GhostBestTime() <= 0 || pl.time < GhostBestTime())) {
                 newBest = true;
@@ -2852,7 +3180,11 @@ int main(int argc, char** argv) {
             pl.facing += diff * fminf(1.0f, 18.0f * frame);
         }
         float hs = Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z});
-        if (pl.grounded && hs > 0.3f) pl.walk += hs * frame * 1.75f;
+        if (pl.level == OPEN_WORLD && !shiftLock && hs > 3) {   // at speed you face where you are going
+            float target = atan2f(pl.vel.x, pl.vel.z);
+            pl.facing += atan2f(sinf(target - pl.facing), cosf(target - pl.facing)) * fminf(1.0f, 10.0f * frame);
+        }
+        if (pl.grounded && hs > 0.3f) pl.walk += fminf(hs, 13.0f) * frame * 1.75f;   // legs top out at a sprint
 
         remoteViews.clear();
         if (client) {
@@ -2870,7 +3202,7 @@ int main(int argc, char** argv) {
                 v.dead = (s.flags & 4) != 0;
                 v.finished = (s.flags & 8) != 0;
                 v.checkpoint = s.checkpoint;
-                v.level = ((s.flags >> 4) & 3) - 1;
+                v.level = ((s.flags >> 4) & 7) - 1;
                 v.deaths = s.deaths;
                 v.time = s.time;
                 v.name = client->remotes[id].name;
@@ -2887,10 +3219,17 @@ int main(int argc, char** argv) {
         Vector3 target = Vector3Add(pl.pos, {0, 0.6f, 0});
         if (shiftLock) target = Vector3Add(target, Vector3Scale(right, 0.9f));
         Vector3 back = {-fwd.x * cosf(camPitch), sinf(camPitch), -fwd.z * cosf(camPitch)};
-        float frac = RayFraction(target, Vector3Add(target, Vector3Scale(back, camDist)));
-        float dist = fmaxf(0.4f, frac * camDist - (frac < 1 ? 0.3f : 0));
+        speedFx += (Clamp((pl.level == OPEN_WORLD ? Vector3Length(pl.vel) - 14 : 0) / 45, 0, 1) - speedFx) * fminf(1.0f, frame * 4);
+        float camD = camDist + speedFx * 3;
+        float frac = RayFraction(target, Vector3Add(target, Vector3Scale(back, camD)));
+        float dist = fmaxf(0.4f, frac * camD - (frac < 1 ? 0.3f : 0));
         cam.target = target;
         cam.position = Vector3Add(target, Vector3Scale(back, dist));
+        cam.fovy = cfg.fov + speedFx * 26;
+        if (pl.level == OPEN_WORLD) {   // keep the camera above the ground
+            float th = OwHeight(cam.position.x, cam.position.z) + 0.8f;
+            if (cam.position.y < th) cam.position.y = th;
+        }
         bool firstPerson = dist < 1.0f;
 
         BeginDrawing();
@@ -3057,6 +3396,7 @@ int main(int argc, char** argv) {
             SetShaderValue(comp, lCamPos, &cam.position, SHADER_UNIFORM_VEC3);
             int volOn = (cfg.rays && cfg.quality >= 1 && shadow.rt.id) ? 1 : 0;
             SetShaderValue(comp, lVolOn, &volOn, SHADER_UNIFORM_INT);
+            SetShaderValue(comp, lSpeedFx, &speedFx, SHADER_UNIFORM_FLOAT);
             SetShaderValue(comp, lSunDir, &lightDir, SHADER_UNIFORM_VEC3);
             SetShaderValueMatrix(comp, lLightVPc, lightVP);
             if (shadow.rt.id) SetShaderValueTexture(comp, lShadowTex, shadow.rt.depth);
@@ -3094,8 +3434,8 @@ int main(int argc, char** argv) {
             Text(rv.name.c_str(), sp2.x, sp2.y, 20, WHITE, true);
         }
 
-        float hudH = pl.level < 0 ? -10 : GhostBestTime() > 0 ? 118 : 92;
-        if (pl.level >= 0) {   // run timer, deaths and best time
+        float hudH = pl.level < 0 || pl.level == OPEN_WORLD ? -10 : GhostBestTime() > 0 ? 118 : 92;
+        if (pl.level >= 0 && pl.level != OPEN_WORLD) {   // run timer, deaths and best time
             DrawRectangleRounded({16, 16, 210, hudH}, 0.25f, 10, Fade(BLACK, 0.4f));
             Text(TextFormat("%d:%05.2f", mins, secs), 30, 24, 40, WHITE);
             Text(TextFormat("Deaths  %d", pl.deaths), 30, 72, 22, {255, 220, 220, 255});
@@ -3107,7 +3447,19 @@ int main(int argc, char** argv) {
         int stages = pl.level >= 0 ? levels[pl.level].stages : 0;
         int stage = pl.finished ? stages : pl.checkpoint;
         float bw = 300, bx = sw / 2.0f - bw / 2;
-        if (pl.level >= 0) {
+        if (pl.level == OPEN_WORLD) {   // speed, top speed, orbs, and landing call-outs
+            float sp = Vector3Length(pl.vel) * 3.6f;
+            DrawRectangleRounded({bx - 16, 14, bw + 32, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
+            Text(TextFormat("%d km/h", (int)sp), sw / 2.0f, 16, 40, sp > 150 ? Color{120, 225, 255, 255} : WHITE, true);
+            float fillW = bw * Clamp(sp / (OW_MAX * 3.6f), 0, 1);
+            DrawRectangleRounded({bx, 62, bw, 10}, 1.0f, 6, Fade(WHITE, 0.2f));
+            DrawRectangleRounded({bx, 62, fillW, 10}, 1.0f, 6, {90, 200, 255, 255});
+            DrawRectangleRounded({16, 16, 230, 92}, 0.25f, 10, Fade(BLACK, 0.4f));
+            Text(TextFormat("Top  %d km/h", (int)(owTopSpeed * 3.6f)), 30, 26, 24, WHITE);
+            Text(TextFormat("Orbs  %d", owOrbs), 30, 58, 24, {150, 225, 255, 255});
+            if (owPopupTimer > 0) Text(owPopup, sw / 2.0f, 110, 36, Fade({140, 230, 255, 255}, fminf(1.0f, owPopupTimer * 2)), true);
+            if (showHelp) Text("Ctrl or E  dive", sw / 2.0f, shh - 30.0f, 20, Fade(WHITE, 0.7f), true);
+        } else if (pl.level >= 0) {
             DrawRectangleRounded({bx - 16, 14, bw + 32, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
             Text(TextFormat("%s   stage %d / %d", levels[pl.level].name, stage, stages), sw / 2.0f, 20, 28, WHITE, true);
             for (int i = 0; i < stages; i++) {
@@ -3119,12 +3471,13 @@ int main(int argc, char** argv) {
             Text("Lobby", sw / 2.0f, 18, 30, WHITE, true);
             Text("Walk into a portal to pick a level", sw / 2.0f, 54, 20, LIGHTGRAY, true);
             Vector3 camF2 = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < 4; i++) {
                 Vector3 at = Vector3Add(levels[i].portal, {0, 6.7f, 0});
                 if (Vector3DotProduct(Vector3Subtract(at, cam.position), camF2) <= 0) continue;
                 Vector2 sp3 = GetWorldToScreenEx(at, cam, sw, shh);
                 Text(levels[i].name, sp3.x, sp3.y - 30, 34, levels[i].color, true);
-                if (ghostTimes[i] > 0) Text(TextFormat("Best %d:%05.2f", (int)ghostTimes[i] / 60, fmodf(ghostTimes[i], 60)), sp3.x, sp3.y + 8, 20, WHITE, true);
+                if (i == OPEN_WORLD) Text("Run fast, land smooth", sp3.x, sp3.y + 8, 20, WHITE, true);
+                if (i < 3 && ghostTimes[i] > 0) Text(TextFormat("Best %d:%05.2f", (int)ghostTimes[i] / 60, fmodf(ghostTimes[i], 60)), sp3.x, sp3.y + 8, 20, WHITE, true);
             }
         }
 
@@ -3145,7 +3498,7 @@ int main(int argc, char** argv) {
                 Color c = rows[i].me ? Color{255, 230, 120, 255} : WHITE;
                 Text(rows[i].name.c_str(), lx + 14, y, 19, c);
                 int lv = rows[i].level;
-                const char* rt = lv < 0 ? "Lobby"
+                const char* rt = lv < 0 ? "Lobby" : lv == OPEN_WORLD ? "Open world"
                                : rows[i].fin ? TextFormat("%s %d:%05.2f", levels[lv].name, (int)(rows[i].time / 60), fmodf(rows[i].time, 60))
                                : TextFormat("%s %d/%d", levels[lv].name, rows[i].stage, levels[lv].stages);
                 Text(rt, lx + lw - 14 - MeasureTextEx(font, rt, 19, 1).x, y, 19, c);
