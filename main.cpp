@@ -70,7 +70,7 @@ static const float SHADOW_HALF = 36.0f;
 enum Kind { NORMAL, BOUNCE, FALLING, CONVEYOR, CHECKPOINT, GOAL, WALL, KILL };
 enum Pattern {
     P_CONCRETE = 0, P_LAVA = 1, P_NEON = 2, P_SKY = 3, P_CLOUD = 4, P_PLASTIC = 5, P_SKIN = 6, P_FABRIC = 7,
-    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19
+    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21
 };
 
 struct Platform {
@@ -178,7 +178,8 @@ static int Add(float x, float top, float z, float sx, float sy, float sz, Kind k
     if (pat >= 0) p.pat = pat;
     else switch (k) {
         case CHECKPOINT: p.pat = P_MOSSY; break;
-        case KILL: case BOUNCE: p.pat = P_NEON; break;
+        case KILL: p.pat = P_MAGMA; break;
+        case BOUNCE: p.pat = P_PAD; break;
         case CONVEYOR: p.pat = P_RUBBER; break;
         case GOAL: p.pat = P_GOLD; break;
         default: p.pat = P_CONCRETE;
@@ -887,6 +888,21 @@ void main() {
         albedo = base * mix(vec3(0.35, 0.5, 0.3), vec3(1.15, 1.1, 0.75), tip) * (0.65 + 0.7 * tint);
         albedo = mix(albedo, albedo * vec3(1.35, 1.15, 0.55), dry * tip);
         rough = 0.55; sss = 0.7;
+    } else if (pattern == 20) {   // magma brick: dark crust split by pulsing, glowing cracks
+        vec3 wp = fragPos * 1.7;
+        float f = fbm(wp + vec3(0.0, time * 0.25, 0.0)), g = fbm(wp * 3.1);
+        float crack = 1.0 - smoothstep(0.0, 0.07, abs(f - 0.5));
+        float pulse = 0.7 + 0.3 * sin(time * 4.0 + f * 12.0);
+        albedo = vec3(0.06, 0.03, 0.02) * (0.6 + 0.8 * g);
+        emit = base * (0.35 + 2.5 * crack) * pulse + vec3(5.0, 0.9, 0.08) * crack * pulse;
+        rough = 0.75; h = g * 0.4 - crack; bump = 0.01;
+    } else if (pattern == 21) {   // bounce pad: dark metal with rings of light rippling out from the middle
+        float top = smoothstep(0.6, 0.9, gn.y);
+        float r = length(lp.xz);
+        float rings = smoothstep(0.55, 0.85, sin(r * 16.0 - time * 7.0) * 0.5 + 0.5);
+        albedo = mix(vec3(0.07, 0.07, 0.08), base * 0.25, top);
+        metal = 0.7 * (1.0 - top); rough = mix(0.35, 0.7, top);
+        emit = base * (top * (0.12 + 1.4 * rings * smoothstep(1.6, 0.2, r)) + 0.08 * (1.0 - top));
     } else if (pattern == 2) {
         emit = base * 5.0 * (0.85 + 0.15 * sin(time * 5.0)); albedo = base * 0.2; rough = 0.3;
     } else if (pattern == 16) {
@@ -1667,6 +1683,13 @@ static void DrawScene(bool withCharacter) {
         if (p.kind == FALLING && p.fallState == 1 && sinf(worldTime * 40) > 0) c = {235, 70, 50, 255};
         Box(p.pos, p.size, c, 0, p.pat);
         float top = p.pos.y + p.size.y * 0.5f;
+        if (p.amp > 0) {   // hover plate: glowing strips along the bottom edges and a thruster below
+            float bot = p.pos.y - p.size.y * 0.5f;
+            Box({p.pos.x, bot + 0.07f, p.pos.z}, {p.size.x + 0.02f, 0.05f, p.size.z + 0.02f}, {70, 160, 255, 255}, 0, P_GLOW);   // glowing band
+            float flick = 0.8f + 0.2f * sinf(worldTime * 30 + p.phase * 7);
+            Color jet = {(unsigned char)(90 * flick), (unsigned char)(190 * flick), 255, 255};
+            Ellipsoid({p.pos.x, bot - 0.05f, p.pos.z}, {0.35f, 0.08f, 0.35f}, jet, P_GLOW);
+        }
         if (p.kind == CONVEYOR) {
             float len = p.size.z, gap = 1.2f, speed = fabsf(p.belt.z);
             for (int k = 0; k < (int)(len / gap); k++) {
