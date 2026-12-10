@@ -29,6 +29,31 @@
 #include <cstring>
 #include <cstdint>
 
+// ---------- settings ----------
+struct Settings {
+    int quality = 2;   // 0 low, 1 medium, 2 high: world detail (grass, embers, lava) and the preset below
+    float renderScale = 1.0f;
+    int shadows = 2;   // 0 off, 1 low, 2 high
+    bool ao = true, bloom = true, rays = true, film = true, aa = true;
+    bool vsync = true, fullscreen = false, showFps = false;
+    int fpsCap = 3;
+    float fov = 65, sens = 1.0f;
+    bool internet = false, discordOn = true;
+    std::string name, lastJoin, serverName, discordAppId;
+};
+static const int FPS_CAPS[] = {30, 60, 120, 144, 0};
+static const char* FPS_NAMES[] = {"30", "60", "120", "144", "Unlimited"};
+static const char* SHADOW_NAMES[] = {"Off", "Low", "High"};
+static const char* QUALITY_NAMES[] = {"Low", "Medium", "High"};
+static Settings cfg;
+static void ApplyQuality(int q) {
+    cfg.quality = q;
+    const float scale[3] = {0.75f, 0.9f, 1.0f};
+    cfg.renderScale = scale[q];
+    cfg.shadows = q == 2 ? 2 : 1;
+    cfg.ao = q >= 1; cfg.rays = q >= 1; cfg.bloom = true; cfg.aa = true;
+}
+
 // ---------- tuning ----------
 static const float G = 72.0f;
 static const float DT = 1.0f / 240.0f;
@@ -66,10 +91,13 @@ struct Crate { Vector3 pos, vel, spawn, half; bool grounded; Vector3 groundVel; 
 struct Solid { Vector3 c, h, vel, belt; Kind kind; int src, idx; };
 struct Hit { int s, axis, sign; };
 struct Particle { Vector3 pos, vel; float life, maxLife, size, gravity; Color color; bool glow; };
-struct Piece { Vector3 pos, vel, radii, axis; float ang, spin; Color color; int pat; float life; };
+struct Look { Color shirt, pants, skin, hair, shoe; };
+// A flying bit after a death: an ellipsoid, or (bone >= 0) one part of the player's body,
+// drawn with base (its pose at the moment of death) and turned about its center.
+struct Piece { Vector3 pos, vel, radii, axis; float ang, spin; Color color; int pat; float life;
+               int bone = -1; Matrix base = MatrixIdentity(); Vector3 center0{}; Look look{}; };
 struct Blob { Vector3 p, r; };
 
-struct Look { Color shirt, pants, skin, hair, shoe; };
 struct Pose {
     Vector3 pos;
     float facing, walk, amt, vy;
@@ -229,7 +257,9 @@ static void BuildLevel() {
     Add(0, 8, 194, 8, 1, 6, GOAL, gold);
 }
 
+static bool SpawnBodyPieces(Vector3 pos, float facing, Vector3 vel, const Look& lk);
 static void SpawnDebris(Vector3 pos, float facing, Vector3 vel, const Look& lk) {
+    if (SpawnBodyPieces(pos, facing, vel, lk)) { Burst(pos, 20, {255, 255, 255, 255}, 6, 8, 0.05f, 0.7f, 20, true); return; }
     Matrix yaw = MatrixRotateY(facing);
     struct Bit { Vector3 at, radii; Color c; int pat; };
     Bit bits[] = {
@@ -505,7 +535,7 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
 static void UpdateEffects(float dt) {
     // embers drifting up from the lava around the player
     static float emberAcc = 0;
-    emberAcc += dt * 45;
+    emberAcc += dt * (cfg.quality == 0 ? 12 : cfg.quality == 1 ? 25 : 45);
     while (emberAcc >= 1 && particles.size() < 600) {
         emberAcc -= 1;
         float a = Rand(0, 2 * PI), r = sqrtf(Rand(0, 1)) * 34;
@@ -592,6 +622,7 @@ in vec3 localPos;
 in vec3 localNormal;
 in vec4 vcol;
 uniform vec3 shirtCol, pantsCol, shoeCol, hairCol;
+uniform int detail;
 uniform vec4 colDiffuse;
 uniform vec3 viewPos;
 uniform vec3 lightDir;
@@ -785,7 +816,7 @@ void main() {
         q += warp * 1.4 + vec2(0.0, time * 0.02);
         float big = fbm(vec3(fragPos.xz * 0.012, time * 0.008));
         float grit = fbm(vec3(fragPos.xz * 1.1, 0.0));
-        float e = cellEdge(q, time * 0.15) + (grit - 0.5) * 0.06;
+        float e = (detail > 0 ? cellEdge(q, time * 0.15) : abs(fbm(vec3(q, time * 0.05)) - 0.5) * 1.6) + (grit - 0.5) * 0.06;
         float w = 0.03 + 0.1 * smoothstep(0.5, 0.72, big);
         float crack = 1.0 - smoothstep(0.0, w, e);
         float blur = smoothstep(0.04, 0.25, length(fwidth(q)));   // far away the cracks blend into an even glow
@@ -1223,8 +1254,8 @@ static Mesh MakeRock(int seed, bool island, int levels) {
 }
 
 // A patch of grass blades over an sx by sz top, leaving a square hole of half-size hole in the middle.
-static Mesh MakeGrass(float sx, float sz, float hole) {
-    int blades = std::min(20000, (int)(sx * sz * 170));
+static Mesh MakeGrass(float sx, float sz, float hole, float density) {
+    int blades = std::min(20000, (int)(sx * sz * density));
     std::vector<float> vtx, nrm;
     std::vector<unsigned char> col;
     std::vector<unsigned short> idx;
@@ -1259,7 +1290,7 @@ static Mesh MakeGrass(float sx, float sz, float hole) {
     return m;
 }
 
-struct GrassPatch { Model model; Vector3 pos; Color color; };
+struct GrassPatch { Model model; Vector3 pos; Color color; int level; };   // level: lowest quality that draws it
 static std::vector<GrassPatch> grassPatches;
 
 struct RockInst { Vector3 pos, scale; float yaw; int model; Color color; };
@@ -1344,6 +1375,8 @@ struct BodyRig {
     std::vector<float> w1;
     Mesh mesh{};
     Model model{};
+    Model parts[13]{};
+    Vector3 partCenter[13]{};
 };
 static BodyRig body;
 static const float BODY_S = 1.80f / 1.76f;   // the model is 1.76 m; players are 1.8 m
@@ -1417,6 +1450,42 @@ static void LoadBody() {
     }
     UploadMesh(&body.mesh, true);
     body.model = LoadModelFromMesh(body.mesh);
+    // one separate mesh per bone, for when the body breaks apart
+    for (int k = 0; k < 13; k++) {
+        std::vector<int> remap(n, -1), verts;
+        std::vector<unsigned short> idx;
+        for (int t = 0; t < BODY_TRIS; t++) {
+            int votes = 0;
+            for (int j = 0; j < 3; j++) { int v = BODY_I[t * 3 + j]; votes += (body.w1[v] > 0.5f ? body.b1[v] : body.b0[v]) == k; }
+            if (votes < 2) continue;
+            for (int j = 0; j < 3; j++) {
+                int v = BODY_I[t * 3 + j];
+                if (remap[v] < 0) { remap[v] = (int)verts.size(); verts.push_back(v); }
+                idx.push_back((unsigned short)remap[v]);
+            }
+        }
+        Mesh m = {};
+        m.vertexCount = (int)verts.size();
+        m.triangleCount = (int)idx.size() / 3;
+        if (!m.triangleCount) continue;
+        m.vertices = (float*)MemAlloc(verts.size() * 3 * sizeof(float));
+        m.normals = (float*)MemAlloc(verts.size() * 3 * sizeof(float));
+        m.colors = (unsigned char*)MemAlloc(verts.size() * 4);
+        m.indices = (unsigned short*)MemAlloc(idx.size() * sizeof(unsigned short));
+        Vector3 sum = {0, 0, 0};
+        for (size_t j = 0; j < verts.size(); j++) {
+            int v = verts[j];
+            Vector3 q = body.rest[v], nn = body.restN[v];
+            m.vertices[j * 3] = q.x; m.vertices[j * 3 + 1] = q.y; m.vertices[j * 3 + 2] = q.z;
+            m.normals[j * 3] = nn.x; m.normals[j * 3 + 1] = nn.y; m.normals[j * 3 + 2] = nn.z;
+            memcpy(m.colors + j * 4, body.mesh.colors + v * 4, 4);
+            sum = Vector3Add(sum, q);
+        }
+        memcpy(m.indices, idx.data(), idx.size() * sizeof(unsigned short));
+        UploadMesh(&m, false);
+        body.parts[k] = LoadModelFromMesh(m);
+        body.partCenter[k] = Vector3Scale(sum, 1.0f / verts.size());
+    }
     body.ready = true;
 }
 
@@ -1426,7 +1495,8 @@ static Matrix AboutJoint(Vector3 j, Matrix r) {
 
 static int locShirt, locPants, locShoe, locHair;
 
-static void DrawCharacter(const Pose& p, const Look& lk) {
+// Bone transforms (rest pose to body space) and the body-to-world transform for a pose.
+static void PoseBones(const Pose& p, Matrix* bone, Matrix& world) {
     Matrix rot = MatrixRotateY(p.facing);
     if (p.tumbling) rot = MatrixMultiply(rot, MatrixRotate(p.tAxis, p.tAngle));
 
@@ -1454,7 +1524,6 @@ static void DrawCharacter(const Pose& p, const Look& lk) {
     float breathe = (p.grounded && amt < 0.1f) ? sinf(worldTime * 2.2f) * 0.006f : 0;
 
     // bone transforms in body space (hips at the origin), then into the world
-    Matrix bone[13];
     bone[0] = MatrixRotateY(-twist * 0.5f);
     bone[1] = MatrixMultiply(AboutJoint(BodyLocal(J_WAIST), MatrixMultiply(MatrixRotateY(twist), MatrixRotateX(lean + breathe))), bone[0]);
     bone[2] = MatrixMultiply(AboutJoint(BodyLocal(J_NECK), MatrixRotateX(-lean * 0.7f - breathe)), bone[1]);
@@ -1469,8 +1538,54 @@ static void DrawCharacter(const Pose& p, const Look& lk) {
         bone[11 + k] = MatrixMultiply(AboutJoint(BodyLocal(Side(J_ELBOW, side)), MatrixRotateX(-elbow)), bone[9 + k]);
     }
     Vector3 root = Vector3Add(p.pos, Vector3Transform({sway, bob, 0}, rot));
-    Matrix world = MatrixMultiply(rot, MatrixTranslate(root.x, root.y, root.z));
+    world = MatrixMultiply(rot, MatrixTranslate(root.x, root.y, root.z));
+}
 
+static void SetBodyColors(const Look& lk) {
+    if (depthPass) return;
+    auto Set = [](int loc, Color col) { Vector3 v = {col.r / 255.0f, col.g / 255.0f, col.b / 255.0f}; SetShaderValue(lit, loc, &v, SHADER_UNIFORM_VEC3); };
+    Set(locShirt, lk.shirt); Set(locPants, lk.pants); Set(locShoe, lk.shoe); Set(locHair, lk.hair);
+}
+
+static bool SpawnBodyPieces(Vector3 pos, float facing, Vector3 vel, const Look& lk) {
+    if (!body.ready) return false;
+    Pose p = {pos, facing, 0, 0, 0, true, false, {1, 0, 0}, 0};
+    Matrix bone[13], world;
+    PoseBones(p, bone, world);
+    for (int k = 0; k < 13; k++) {
+        if (!body.parts[k].meshCount) continue;
+        Piece q = {};
+        q.bone = k;
+        q.base = MatrixMultiply(bone[k], world);
+        q.center0 = Vector3Transform(body.partCenter[k], q.base);
+        q.pos = q.center0;
+        Vector3 out = Vector3Subtract(q.center0, Vector3Add(pos, {0, 0.2f, 0}));
+        out = Vector3Normalize({out.x + Rand(-0.4f, 0.4f), 0.5f, out.z + Rand(-0.4f, 0.4f)});
+        q.vel = Vector3Add(Vector3Scale(vel, 0.4f), Vector3Scale(out, Rand(3, 7)));
+        q.vel.y += Rand(5, 10);
+        q.radii = {0.08f, 0.08f, 0.08f};
+        q.axis = Vector3Normalize({Rand(-1, 1), Rand(-1, 1), Rand(-1, 1)});
+        q.spin = Rand(-9, 9);
+        q.life = RESPAWN_TIME;
+        q.look = lk;
+        q.color = lk.skin;
+        pieces.push_back(q);
+    }
+    return true;
+}
+
+static void DrawBodyPiece(const Piece& q) {
+    Model& m = body.parts[q.bone];
+    m.materials[0].shader = depthPass ? depthSh : lit;
+    SetBodyColors(q.look);
+    Matrix t = MatrixMultiply(MatrixMultiply(MatrixMultiply(q.base, MatrixTranslate(-q.center0.x, -q.center0.y, -q.center0.z)),
+                                             MatrixRotate(q.axis, q.ang)), MatrixTranslate(q.pos.x, q.pos.y, q.pos.z));
+    DrawPart(m, t, {1, 1, 1}, q.look.skin, P_BODY, 0);
+}
+
+static void DrawCharacter(const Pose& p, const Look& lk) {
+    Matrix bone[13], world;
+    PoseBones(p, bone, world);
     if (body.ready) {
         float* vp = body.mesh.vertices;
         float* np = body.mesh.normals;
@@ -1489,10 +1604,7 @@ static void DrawCharacter(const Pose& p, const Look& lk) {
         UpdateMeshBuffer(body.mesh, 2, np, BODY_VERTS * 3 * sizeof(float), 0);
         body.model.meshes[0] = body.mesh;
         body.model.materials[0].shader = depthPass ? depthSh : lit;
-        if (!depthPass) {
-            auto Set = [](int loc, Color col) { Vector3 v = {col.r / 255.0f, col.g / 255.0f, col.b / 255.0f}; SetShaderValue(lit, loc, &v, SHADER_UNIFORM_VEC3); };
-            Set(locShirt, lk.shirt); Set(locPants, lk.pants); Set(locShoe, lk.shoe); Set(locHair, lk.hair);
-        }
+        SetBodyColors(lk);
         DrawPart(body.model, world, {1, 1, 1}, lk.skin, P_BODY, 0);
     }
 
@@ -1561,7 +1673,7 @@ static void DrawScene(bool withCharacter) {
 
     if (!depthPass) {
         rlDisableBackfaceCulling();
-        for (auto& g : grassPatches) DrawPart(g.model, MatrixTranslate(g.pos.x, g.pos.y, g.pos.z), {1, 1, 1}, g.color, P_GRASS, 0);
+        for (auto& g : grassPatches) if (cfg.quality >= g.level) DrawPart(g.model, MatrixTranslate(g.pos.x, g.pos.y, g.pos.z), {1, 1, 1}, g.color, P_GRASS, 0);
         rlEnableBackfaceCulling();
     }
     for (auto& s : spinners) {
@@ -1592,7 +1704,10 @@ static void DrawScene(bool withCharacter) {
     }
     for (auto& r : remoteViews) if (!r.dead) DrawCharacter(r.pose, r.look);
 
-    for (auto& q : pieces) Ellipsoid(q.pos, q.radii, q.color, q.pat, MatrixRotate(q.axis, q.ang));
+    for (auto& q : pieces) {
+        if (q.bone >= 0) DrawBodyPiece(q);
+        else Ellipsoid(q.pos, q.radii, q.color, q.pat, MatrixRotate(q.axis, q.ang));
+    }
 }
 
 static void DrawEffects() {
@@ -1639,20 +1754,6 @@ static net::PlayerState MyState() {
 //                              SETTINGS
 // =====================================================================
 
-struct Settings {
-    float renderScale = 1.0f;
-    int shadows = 2;   // 0 off, 1 low, 2 high
-    bool ao = true, bloom = true, rays = true, film = true, aa = true;
-    bool vsync = true, fullscreen = false, showFps = false;
-    int fpsCap = 3;
-    float fov = 65, sens = 1.0f;
-    bool internet = false, discordOn = true;
-    std::string name, lastJoin, serverName, discordAppId;
-};
-static const int FPS_CAPS[] = {30, 60, 120, 144, 0};
-static const char* FPS_NAMES[] = {"30", "60", "120", "144", "Unlimited"};
-static const char* SHADOW_NAMES[] = {"Off", "Low", "High"};
-static Settings cfg;
 
 static std::string ConfigPath() {
     std::string dir = SettingsDir();
@@ -1663,6 +1764,7 @@ static std::string ConfigPath() {
 static void SaveSettings() {
     FILE* f = fopen(ConfigPath().c_str(), "w");
     if (!f) return;
+    fprintf(f, "quality=%d\n", cfg.quality);
     fprintf(f, "renderScale=%g\nshadows=%d\nao=%d\nbloom=%d\nrays=%d\nfilm=%d\naa=%d\nvsync=%d\nfullscreen=%d\n"
                "showFps=%d\nfpsCap=%d\nfov=%g\nsens=%g\ninternet=%d\nname=%s\nlastJoin=%s\nserverName=%s\ndiscordOn=%d\ndiscordAppId=%s\n",
             cfg.renderScale, cfg.shadows, cfg.ao, cfg.bloom, cfg.rays, cfg.film, cfg.aa, cfg.vsync, cfg.fullscreen,
@@ -1683,7 +1785,8 @@ static void LoadSettings() {
         std::string k = l.substr(0, eq), v = l.substr(eq + 1);
         int i = atoi(v.c_str());
         float x = (float)atof(v.c_str());
-        if (k == "renderScale") cfg.renderScale = Clamp(x, 0.5f, 1.0f);
+        if (k == "quality") cfg.quality = std::clamp(i, 0, 2);
+        else if (k == "renderScale") cfg.renderScale = Clamp(x, 0.5f, 1.0f);
         else if (k == "shadows") cfg.shadows = std::clamp(i, 0, 2);
         else if (k == "ao") cfg.ao = i;
         else if (k == "bloom") cfg.bloom = i;
@@ -1921,9 +2024,11 @@ static void BuildScenery() {
     }
     for (auto& p : plats)
         if (p.kind == CHECKPOINT && p.pat == P_MOSSY) {
-            Mesh gm = MakeGrass(p.size.x, p.size.z, 1.4f);
-            grassPatches.push_back({LoadModelFromMesh(gm), {p.base.x, p.base.y + p.size.y * 0.5f, p.base.z}, p.color});
-            grassPatches.back().model.materials[0].shader = lit;
+            for (int level = 1; level <= 2; level++) {   // medium draws one half of the blades, high both
+                Mesh gm = MakeGrass(p.size.x, p.size.z, 1.4f, 85);
+                grassPatches.push_back({LoadModelFromMesh(gm), {p.base.x, p.base.y + p.size.y * 0.5f, p.base.z}, p.color, level});
+                grassPatches.back().model.materials[0].shader = lit;
+            }
         }
     for (auto& p : plats) {
         bool solid = p.amp == 0 && (p.kind == NORMAL || p.kind == CHECKPOINT || p.kind == GOAL) &&
@@ -2007,6 +2112,7 @@ int main(int argc, char** argv) {
     locShirt = GetShaderLocation(lit, "shirtCol"); locPants = GetShaderLocation(lit, "pantsCol");
     locShoe = GetShaderLocation(lit, "shoeCol"); locHair = GetShaderLocation(lit, "hairCol");
     int locView = GetShaderLocation(lit, "viewPos"), locTime = GetShaderLocation(lit, "time");
+    int locDetail = GetShaderLocation(lit, "detail");
     int locLightVP = GetShaderLocation(lit, "lightVP"), locShadow = GetShaderLocation(lit, "shadowMap");
     int locUseShadow = GetShaderLocation(lit, "useShadow"), locShadowTexel = GetShaderLocation(lit, "shadowTexel");
     Vector3 lightDir = Vector3Normalize({0.55f, -0.5f, -0.67f});
@@ -2310,6 +2416,7 @@ int main(int argc, char** argv) {
         float t = (float)GetTime();
         SetShaderValue(lit, locView, &cam.position, SHADER_UNIFORM_VEC3);
         SetShaderValue(lit, locTime, &t, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(lit, locDetail, &cfg.quality, SHADER_UNIFORM_INT);
         SetShaderValueMatrix(lit, locLightVP, lightVP);
         if (shadow.rt.id) {
             int slot = 10;
@@ -2518,11 +2625,12 @@ int main(int argc, char** argv) {
             if (ui.Button({bx2, nb, 170, 44}, "Restart run")) { FullReset(); menuOpen = false; }
             if (ui.Button({bx2, Y + H - 64, 170, 44}, "Quit game")) quit = true;
 
-            float cx = X + 220, cy = Y + 76, cw = W - 244, rh2 = 33;
+            float cx = X + 220, cy = Y + 76, cw = W - 244, rh2 = 31;
             DrawRectangleRounded({cx - 10, Y + 70, cw + 20, H - 90}, 0.04f, 8, Fade(WHITE, 0.04f));
             if (menuPage == 0) {
                 float row = cy;
                 auto R = [&]() { Rectangle rr = {cx + 6, row, cw - 12, rh2}; row += rh2 + 3; return rr; };
+                if (ui.Choice(R(), "Graphics quality", cfg.quality, QUALITY_NAMES, 3)) ApplyQuality(cfg.quality);
                 ui.Slider(R(), "Render resolution", cfg.renderScale, 0.5f, 1.0f, TextFormat("%d%%", (int)roundf(cfg.renderScale * 100)), 1);
                 cfg.renderScale = roundf(cfg.renderScale * 20) / 20;
                 ui.Choice(R(), "Shadows", cfg.shadows, SHADOW_NAMES, 3);
