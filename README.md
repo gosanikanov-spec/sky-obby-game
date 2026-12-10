@@ -17,8 +17,9 @@ push crates, ride conveyor belts and race your friends to the golden finish.
   apart at the joints when you die
 - A molten lava sea with drifting cooled plates and glowing cracks, embers rising from it,
   glowing smoke over it and its orange light on everything above
-- Craggy rock spires and floating islands, swaying grass, weathered stone, and a sky with
-  drifting clouds
+- Craggy rock spires and floating islands, swaying grass, weathered stone, a sky with
+  drifting clouds, and a smoking volcano on the horizon
+- Volumetric light shafts through the haze
 - Physically based lighting, soft sun shadows, ambient occlusion, bloom, sun rays and
   procedural materials
 - Graphics quality setting (Low, Medium, High) in the Esc menu for slower computers

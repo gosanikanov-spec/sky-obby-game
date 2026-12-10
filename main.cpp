@@ -70,7 +70,7 @@ static const float SHADOW_HALF = 36.0f;
 enum Kind { NORMAL, BOUNCE, FALLING, CONVEYOR, CHECKPOINT, GOAL, WALL, KILL };
 enum Pattern {
     P_CONCRETE = 0, P_LAVA = 1, P_NEON = 2, P_SKY = 3, P_CLOUD = 4, P_PLASTIC = 5, P_SKIN = 6, P_FABRIC = 7,
-    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22
+    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22, P_VOLCANO = 23, P_SMOKE = 24
 };
 
 struct Platform {
@@ -941,6 +941,22 @@ void main() {
         albedo = mix(vec3(0.07, 0.07, 0.08), base * 0.25, top);
         metal = 0.7 * (1.0 - top); rough = mix(0.35, 0.7, top);
         emit = base * (top * (0.12 + 1.4 * rings * smoothstep(1.6, 0.2, r)) + 0.08 * (1.0 - top));
+    } else if (pattern == 23) {   // volcano: ash-dark ridged slopes, a glowing crater and lava channels running down
+        vec3 q = localPos;
+        float r = length(q.xz), ang = atan(q.z, q.x);
+        float f = fbm(fragPos * 0.02), g = fbm(fragPos * 0.15);
+        albedo = base * (0.45 + 0.55 * f) * (0.8 + 0.35 * g);
+        float crater = smoothstep(0.22, 0.12, r);
+        float wig = fbm(vec3(q.xz * 4.0, 1.0)) * 5.0;
+        float channel = smoothstep(0.86, 0.97, sin(ang * 7.0 + wig) * 0.5 + 0.5) * smoothstep(0.85, 0.25, r) * smoothstep(0.12, 0.2, r);
+        float flow = 0.65 + 0.35 * sin(r * 60.0 - time * 1.2);
+        albedo = mix(albedo, vec3(0.03, 0.025, 0.02), max(crater, channel));
+        emit = vec3(7.0, 1.4, 0.12) * (crater * 1.4 + channel * flow);
+        rough = 0.92; h = g; bump = 0.4;
+    } else if (pattern == 24) {   // smoke: grey, lit from below by the crater
+        albedo = base * 0.9;
+        rough = 1.0;
+        emit = vec3(1.2, 0.3, 0.06) * exp(-max(fragPos.y - 150.0, 0.0) / 40.0) * 0.5;
     } else if (pattern == 2) {
         emit = base * 5.0 * (0.85 + 0.15 * sin(time * 5.0)); albedo = base * 0.2; rough = 0.3;
     } else if (pattern == 16) {
@@ -999,7 +1015,9 @@ void main() {
     float fogAmt = 1.0 - exp(-fogInt - max(dist - 60.0, 0.0) * 0.0008);
     float low = smoothstep(2.0, -11.5, fragPos.y);
     vec3 fogCol = mix(skyBase(rd), vec3(0.62, 0.2, 0.07) * (0.8 + 0.4 * noise(vec3(fragPos.xz * 0.05, time * 0.2))), low * 0.6);
-    finalColor = vec4(mix(c, fogCol, clamp(fogAmt, 0.0, 1.0)), 1.0);
+    float alpha = 1.0;
+    if (pattern == 24) alpha = clamp(pow(max(dot(gn, V), 0.0), 1.6) * colDiffuse.a * 0.8, 0.0, 1.0);   // soft edges
+    finalColor = vec4(mix(c, fogCol, clamp(fogAmt, 0.0, 1.0)), alpha);
 })";
 
 static const char* DEPTH_VS = R"(#version 330
@@ -1400,6 +1418,54 @@ static Mesh MakeGrass(float sx, float sz, float hole, float density) {
     return m;
 }
 
+// The volcano on the horizon: rings around a crater, radius 1 and height 1, with ridged slopes.
+static Mesh MakeVolcano() {
+    const int R = 56, S = 120;
+    std::vector<Vector3> pos;
+    std::vector<unsigned short> idx;
+    auto H = [](float r, float a) {
+        float ridge = Ridged3({cosf(a) * 2.5f, r * 4.0f, sinf(a) * 2.5f}, 4, 41) * 0.12f;
+        float body = r < 0.16f ? 0.86f + (r / 0.16f) * 0.12f : powf(1.0f - (r - 0.16f) / 0.84f, 1.35f) * 0.98f;
+        if (r < 0.2f) body -= (0.2f - r) * 0.6f;   // the crater bowl
+        return body + ridge * (r > 0.18f ? (1.0f - r) : 0.2f) + Fbm3({cosf(a) * r * 6, 0, sinf(a) * r * 6}, 3, 7) * 0.04f;
+    };
+    pos.push_back({0, H(0, 0), 0});
+    for (int i = 1; i <= R; i++)
+        for (int j = 0; j < S; j++) {
+            float r = i / (float)R, a = 2 * PI * j / S;
+            pos.push_back({cosf(a) * r, H(r, a), sinf(a) * r});
+        }
+    for (int j = 0; j < S; j++) idx.insert(idx.end(), {0, (unsigned short)(1 + (j + 1) % S), (unsigned short)(1 + j)});
+    for (int i = 1; i < R; i++)
+        for (int j = 0; j < S; j++) {
+            unsigned short a = (unsigned short)(1 + (i - 1) * S + j), b = (unsigned short)(1 + (i - 1) * S + (j + 1) % S);
+            unsigned short c = (unsigned short)(1 + i * S + j), d = (unsigned short)(1 + i * S + (j + 1) % S);
+            idx.insert(idx.end(), {a, b, c, b, d, c});
+        }
+    std::vector<Vector3> nrm(pos.size(), {0, 0, 0});
+    for (size_t t = 0; t < idx.size(); t += 3) {
+        Vector3 fn = Vector3CrossProduct(Vector3Subtract(pos[idx[t + 1]], pos[idx[t]]), Vector3Subtract(pos[idx[t + 2]], pos[idx[t]]));
+        for (int k = 0; k < 3; k++) nrm[idx[t + k]] = Vector3Add(nrm[idx[t + k]], fn);
+    }
+    Mesh m = {};
+    m.vertexCount = (int)pos.size();
+    m.triangleCount = (int)idx.size() / 3;
+    m.vertices = (float*)MemAlloc(pos.size() * 3 * sizeof(float));
+    m.normals = (float*)MemAlloc(pos.size() * 3 * sizeof(float));
+    m.indices = (unsigned short*)MemAlloc(idx.size() * sizeof(unsigned short));
+    for (size_t i = 0; i < pos.size(); i++) {
+        Vector3 n = Vector3Normalize(nrm[i]);
+        if (n.y < 0) n = Vector3Negate(n);
+        memcpy(m.vertices + i * 3, &pos[i], sizeof(Vector3));
+        memcpy(m.normals + i * 3, &n, sizeof(Vector3));
+    }
+    memcpy(m.indices, idx.data(), idx.size() * sizeof(unsigned short));
+    UploadMesh(&m, false);
+    return m;
+}
+static Model volcano{};
+static const Vector3 VOLCANO_POS = {165, -14, 470}, VOLCANO_SCALE = {200, 175, 200};
+
 struct GrassPatch { Model model; Vector3 pos; Color color; int level; };   // level: lowest quality that draws it
 static std::vector<GrassPatch> grassPatches;
 
@@ -1414,6 +1480,7 @@ static void SetPassShader() {
     tube.materials[0].shader = s;
     for (auto& r : rockModels) if (r.meshCount) r.materials[0].shader = s;
     for (auto& g : grassPatches) g.model.materials[0].shader = lit;
+    if (volcano.meshCount) volcano.materials[0].shader = s;
 }
 
 static void DrawPart(Model& mdl, Matrix m, Vector3 size, Color c, int pattern, int isBox, float taper = 1.0f) {
@@ -1750,6 +1817,19 @@ static void DrawFace(const Matrix* bone, Matrix world, const Look& lk) {
 struct RemoteView { int id; Pose pose; Look look; bool dead, finished; int checkpoint, deaths; float time; std::string name; };
 static std::vector<RemoteView> remoteViews;
 
+// The volcano's smoke: soft puffs that rise from the crater, swell, drift with the wind and fade.
+static void DrawVolcanoSmoke() {
+    Vector3 top = {VOLCANO_POS.x, VOLCANO_POS.y + VOLCANO_SCALE.y * 0.93f, VOLCANO_POS.z};
+    const int N = 22;
+    for (int i = N - 1; i >= 0; i--) {
+        float k = fmodf(worldTime * 0.018f + i / (float)N, 1.0f);
+        float rad = 14 + k * 70;
+        Vector3 at = {top.x - k * 140 + sinf(i * 2.3f) * 10, top.y + k * 230, top.z + k * 60 + cosf(i * 1.7f) * 10};
+        float fade = Clamp(k / 0.08f, 0, 1) * (1 - k);
+        Ellipsoid(at, {rad, rad * 0.8f, rad}, {80, 76, 74, (unsigned char)(255 * fade)}, P_SMOKE);
+    }
+}
+
 static Pose MyPose() {
     return {pl.pos, pl.facing, pl.walk, fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK),
             pl.vel.y, pl.grounded, pl.tumble > 0, pl.tumbleAxis, pl.tumbleAngle};
@@ -1757,6 +1837,10 @@ static Pose MyPose() {
 
 static void DrawScene(bool withCharacter) {
     Box({0, -12, 100}, {800, 1, 800}, WHITE, 0, P_LAVA);
+    if (!depthPass && volcano.meshCount) {
+        Matrix m = MatrixMultiply(MatrixScale(VOLCANO_SCALE.x, VOLCANO_SCALE.y, VOLCANO_SCALE.z), MatrixTranslate(VOLCANO_POS.x, VOLCANO_POS.y, VOLCANO_POS.z));
+        DrawPart(volcano, m, {1, 1, 1}, {96, 82, 74, 255}, P_VOLCANO, 0);
+    }
     for (auto& r : scenery) {
         if (depthPass && (fabsf(r.pos.x - pl.pos.x) > 90 + r.scale.x || fabsf(r.pos.z - pl.pos.z) > 90 + r.scale.z)) continue;   // too far to reach the shadow map
         Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(r.scale.x, r.scale.y, r.scale.z), MatrixRotateY(r.yaw)), MatrixTranslate(r.pos.x, r.pos.y, r.pos.z));
@@ -2162,6 +2246,8 @@ static void MakeShadowMap(ShadowMap& s, int res) {
 // Rock spires rising from the lava, floating boulders, and a rocky underside below each solid platform.
 static void BuildScenery() {
     for (int i = 0; i < 6; i++) rockModels[i] = LoadModelFromMesh(MakeRock(11 + i * 101, i == 3, i < 3 ? 5 : 4));
+    volcano = LoadModelFromMesh(MakeVolcano());
+    volcano.materials[0].shader = lit;
     SetRandomSeed(7);
     const Color cliff = {100, 88, 78, 255}, dark = {72, 66, 62, 255};
     for (int i = 0; i < 26; i++) {   // spires: far ones tall, near ones shorter
@@ -2623,6 +2709,11 @@ int main(int argc, char** argv) {
         rlEnableDepthMask();
         rlEnableBackfaceCulling();
         DrawScene(!firstPerson);
+        rlDisableDepthMask();
+        BeginBlendMode(BLEND_ALPHA);
+        DrawVolcanoSmoke();
+        EndBlendMode();
+        rlEnableDepthMask();
         if (showGhost && !pl.finished && ghostBest.size() > 1) {   // the best run, replayed at the same run time
             float ft = pl.time / GHOST_DT;
             size_t i = std::min((size_t)ft, ghostBest.size() - 2);
