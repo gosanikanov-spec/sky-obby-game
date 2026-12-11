@@ -19,6 +19,7 @@
 #include "discord.h"
 #include "body_mesh.h"
 #include "sound.h"
+#include "voxel.h"
 #include <csignal>
 #include <vector>
 #include <cmath>
@@ -70,7 +71,7 @@ static const float SHADOW_HALF = 36.0f;
 enum Kind { NORMAL, BOUNCE, FALLING, CONVEYOR, CHECKPOINT, GOAL, WALL, KILL };
 enum Pattern {
     P_CONCRETE = 0, P_LAVA = 1, P_NEON = 2, P_SKY = 3, P_CLOUD = 4, P_PLASTIC = 5, P_SKIN = 6, P_FABRIC = 7,
-    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22, P_VOLCANO = 23, P_SMOKE = 24, P_PORTAL = 25, P_TERRAIN = 26, P_LEAVES = 27, P_GOLF = 28, P_SNOW = 29
+    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22, P_VOLCANO = 23, P_SMOKE = 24, P_PORTAL = 25, P_TERRAIN = 26, P_LEAVES = 27, P_GOLF = 28, P_SNOW = 29, P_VOXEL = 30
 };
 
 struct Platform {
@@ -174,8 +175,8 @@ static void MoveAxis(Vector3& pos, Vector3 half, int axis, float d, int skipSrc,
 // The lobby and three levels share one world, side by side.
 struct Level { const char* name; int startPlat; int stages; Color color; Vector3 portal; };
 static const int OPEN_WORLD = 3, GOLF = 4, SKI = 5;
-static const int LAVA_RISE = 6, FALLING_FLOOR = 7, SWEEPER = 8, SKY_DIVE = 9, TARGET_THROW = 10, NUM_LEVELS = 11;
-static bool IsMini(int level) { return level >= LAVA_RISE; }
+static const int LAVA_RISE = 6, FALLING_FLOOR = 7, SWEEPER = 8, SKY_DIVE = 9, TARGET_THROW = 10, CREATIVE = 11, NUM_LEVELS = 12;
+static bool IsMini(int level) { return level >= LAVA_RISE && level <= TARGET_THROW; }
 static const float MINI_Z = -250;   // the minigame arenas sit in a row behind the lobby
 static Level levels[NUM_LEVELS] = {{"Easy", 0, 5, {80, 230, 120, 255}, {15, 0, -42}},     // +x is on your left as you face the courses
                                    {"Medium", 0, 8, {255, 190, 60, 255}, {9, 0, -42}},
@@ -187,7 +188,8 @@ static Level levels[NUM_LEVELS] = {{"Easy", 0, 5, {80, 230, 120, 255}, {15, 0, -
                                    {"Falling Floor", 0, 0, {190, 120, 255, 255}, {6, 0, -62}},
                                    {"Sweeper", 0, 0, {255, 230, 90, 255}, {0, 0, -62}},
                                    {"Sky Dive", 0, 0, {120, 220, 255, 255}, {-6, 0, -62}},
-                                   {"Target Throw", 0, 0, {255, 110, 160, 255}, {-12, 0, -62}}};
+                                   {"Target Throw", 0, 0, {255, 110, 160, 255}, {-12, 0, -62}},
+                                   {"Creative", 0, 0, {130, 220, 90, 255}, {18, 0, -62}}};
 static bool HasGhost(int level) { return (level >= 0 && level < 3) || level == SKI; }
 static int lobbyPlat = 0, buildLevel = -1;
 static const Vector3 PORTAL_HALF = {1.4f, 1.9f, 0.45f};
@@ -675,6 +677,11 @@ static void FullReset() {
         spinners[sweepSpin[1]].c.y = 400; spinners[sweepSpin[1]].angle = PI / 2;
     }
     if (pl.level == SWEEPER) pl.spawn.z -= 7;   // start at the edge, clear of the bar and the pillar
+    if (pl.level == CREATIVE) {   // on top of the middle of the island
+        int x = vox::NX / 2, z = vox::NZ / 2 - 6, y = vox::NY - 1;
+        while (y > 0 && !vox::Solid(x, y, z)) y--;
+        pl.spawn = Vector3Add(vox::Corner(x, y + 1, z), {0.5f, pl.half.y + 0.05f, 0.5f});
+    }
     pl.facing = 0;
     pl.deaths = 0;
     pl.time = 0;
@@ -1182,7 +1189,39 @@ static void StepMinigame() {
     }
 }
 
+// Creative: walking with a small jump, or flying (F or a double tap of Space), against the blocks.
+static bool voxFly = false, voxUp = false, voxDown = false, voxAim = false;
+static int voxSel = 0, voxHit[3], voxBefore[3];
+static void StepCreative(Vector3 wish, bool jumpHeld) {
+    Vector3 v = pl.vel;
+    float speed = voxFly ? 11.0f : 5.0f, acc = (pl.grounded || voxFly) ? 60.0f : 25.0f;
+    auto Approach = [](float& a, float target, float step) { a += Clamp(target - a, -step, step); };
+    Approach(v.x, wish.x * speed, acc * DT);
+    Approach(v.z, wish.z * speed, acc * DT);
+    if (voxFly) Approach(v.y, (voxUp ? 8.0f : 0.0f) - (voxDown ? 8.0f : 0.0f), 40 * DT);
+    else {
+        v.y -= 32 * DT;
+        if (pl.grounded && (pl.jumpBuf > 0 || jumpHeld)) { v.y = 9.4f; pl.jumpBuf = 0; }   // about a block and a quarter
+    }
+    Vector3 h = Vector3Subtract(pl.half, {0.002f, 0.002f, 0.002f});
+    pl.grounded = false;
+    for (int axis : {1, 0, 2}) {   // move one axis at a time, stopping at blocks
+        float d = axis == 0 ? v.x * DT : axis == 1 ? v.y * DT : v.z * DT;
+        Comp(pl.pos, axis) += d;
+        if (vox::BoxHits(pl.pos, h)) {
+            Comp(pl.pos, axis) -= d;
+            if (axis == 1 && d < 0) { pl.grounded = true; if (voxFly && !voxDown) voxFly = false; }   // landing ends flight
+            Comp(v, axis) = 0;
+        }
+    }
+    pl.vel = v;
+    pl.groundVel = {0, 0, 0};
+    pl.jumpBuf -= DT;
+    if (pl.pos.y < KILL_Y) { pl.pos = pl.spawn; pl.vel = {0, 0, 0}; }   // fell off the island: back on top
+}
+
 static void StepPlayer(Vector3 wish, bool jumpHeld) {
+    if (pl.level == CREATIVE) { StepCreative(wish, jumpHeld); return; }
     if (pl.level == TARGET_THROW) { StepThrow(); return; }
     if (pl.level == OPEN_WORLD) { StepOpenWorld(wish, jumpHeld); return; }
     if (pl.level == SKI) { StepSki(jumpHeld); return; }
@@ -1724,6 +1763,43 @@ void main() {
         albedo = mix(snow, vec3(0.28, 0.27, 0.29) * (0.6 + 0.6 * g), rockW);
         rough = mix(0.55, 0.9, rockW); sss = 0.35 * (1.0 - rockW); h = f * 0.5 + g * 0.5; bump = 0.02;
         emit = vec3(1.0) * step(0.996, hash3(floor(wp * 25.0))) * max(dot(gn, -lightDir), 0.0) * 1.5 * (1.0 - rockW);   // glints
+    } else if (pattern == 30) {   // blocks: chunky 16 x 16 textures, shaded darker in corners
+        int type = int(vcol.r * 255.0 / 16.0 + 0.5), face = int(vcol.g * 255.0 / 40.0 + 0.5);
+        vec3 inside = fragPos - gn * 0.01;
+        vec3 fp = fract(inside);
+        vec2 uv = abs(gn.y) > 0.5 ? fp.xz : abs(gn.x) > 0.5 ? vec2(fp.z, fp.y) : fp.xy;
+        uv = floor(uv * 16.0) / 16.0;
+        vec3 tp = floor(inside * 16.0);
+        float n = hash3(tp), n2 = hash3(tp + 7.3);
+        vec3 dirt = vec3(0.53, 0.38, 0.24) * (0.8 + 0.3 * n);
+        vec3 grassC = mix(vec3(0.35, 0.62, 0.2), vec3(0.42, 0.7, 0.25), n) * (0.85 + 0.2 * n2);
+        vec3 col = dirt;
+        if (type == 1) col = face == 0 ? grassC : face == 2 ? dirt : (uv.y > 0.8 - n * 0.15 ? grassC : dirt);
+        else if (type == 3) col = vec3(0.5, 0.5, 0.52) * (0.75 + 0.3 * n) * (n2 > 0.88 ? 0.7 : 1.0);
+        else if (type == 4) {
+            float board = floor(uv.y * 4.0);
+            col = vec3(0.66, 0.5, 0.3) * (0.85 + 0.15 * n);
+            if (fract(uv.y * 4.0) < 0.0625 || fract(uv.x + board * 0.5) < 0.0625) col *= 0.62;
+        } else if (type == 5) {
+            if (face == 1) col = vec3(0.42, 0.3, 0.18) * (0.7 + 0.35 * hash3(vec3(floor(uv.x * 16.0), 1.0, tp.y)));
+            else col = vec3(0.66, 0.5, 0.3) * (fract(length(uv - 0.5) * 7.0) < 0.3 ? 0.75 : 1.0) * (0.9 + 0.1 * n);
+        } else if (type == 6) {
+            float row = floor(uv.y * 4.0);
+            bool mortar = fract(uv.y * 4.0) < 0.125 || fract(uv.x * 2.0 + mod(row, 2.0) * 0.5) < 0.0625;
+            col = mortar ? vec3(0.75, 0.72, 0.68) : vec3(0.62, 0.27, 0.2) * (0.85 + 0.2 * n);
+        } else if (type == 7) col = vec3(0.87, 0.82, 0.6) * (0.9 + 0.12 * n);
+        else if (type == 8) col = vec3(0.25, 0.5, 0.15) * (0.45 + 0.8 * n);
+        else if (type == 9) {
+            bool frame = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y)) < 0.07;
+            col = frame ? vec3(0.9, 0.95, 1.0) : vec3(0.68, 0.84, 0.92) * (0.9 + 0.1 * step(0.5, fract((uv.x + uv.y) * 3.0)));
+            rough = 0.08;
+        } else if (type == 10) {
+            bool frame = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y)) < 0.125;
+            col = frame ? vec3(0.45, 0.32, 0.2) : vec3(1.0, 0.85, 0.55) * (0.9 + 0.1 * n);
+            if (!frame) emit = pow(col, vec3(2.2)) * 3.5;
+        }
+        albedo = pow(col, vec3(2.2)) * pow(vcol.a, 1.4);
+        if (type != 9) rough = 0.85;
     } else if (pattern == 27) {   // pine needles: dark, clumpy, light shining through at the edges
         float f = fbm(fragPos * 1.8), g = fbm(fragPos * 7.0);
         albedo = base * (0.45 + 0.7 * f) * (0.75 + 0.4 * g);
@@ -2557,7 +2633,7 @@ static int locShirt, locPants, locShoe, locHair;
 // Each character keeps a little state between frames, so poses blend instead of snapping.
 struct AnimState {
     unsigned frame = 0;
-    float air = 0, tumble = 0, crouch = 0, bank = 0, idle = 0, lastFacing = 0, lastVy = 0;
+    float air = 0, tumble = 0, crouch = 0, bank = 0, idle = 0, lastFacing = 0, lastVy = 0, freefall = 0;
     bool grounded = true, started = false;
 };
 static std::map<int, AnimState> anims;   // by player id; -1 is you, -2 the ghost
@@ -2567,6 +2643,7 @@ static unsigned animFrame = 1;
 struct Rig {
     float leg[2], knee[2], foot[2], arm[2], elbow[2];
     float splay, bob, twist, lean, sway, bank, headYaw, headPitch, breathe;
+    float pitch;   // the whole body tipped forward (skydiving)
 };
 static Rig RigLerp(const Rig& a, const Rig& b, float t) {
     Rig r;
@@ -2590,6 +2667,8 @@ static Rig AnimateRig(const Pose& p, AnimState* st) {
         float turn = dt > 0 ? atan2f(sinf(p.facing - st->lastFacing), cosf(p.facing - st->lastFacing)) / dt : 0;
         st->bank += (Clamp(-turn * 0.05f * p.amt, -0.3f, 0.3f) - st->bank) * fminf(1.0f, dt * 8.0f);
         st->idle = (p.grounded && p.amt < 0.05f) ? st->idle + dt : 0;
+        bool falling = !p.grounded && !p.tumbling && p.vy < -14;   // a long fast fall: go into a skydive
+        st->freefall += ((falling ? 1.0f : 0.0f) - st->freefall) * fminf(1.0f, dt * (falling ? 2.5f : 9.0f));
         st->lastFacing = p.facing; st->lastVy = p.vy; st->grounded = p.grounded;
     }
 
@@ -2640,6 +2719,22 @@ static Rig AnimateRig(const Pose& p, AnimState* st) {
     tum.arm[1] = 2.2f + sinf(f * 1.3f); tum.arm[0] = 2.2f - sinf(f * 1.1f); tum.elbow[0] = tum.elbow[1] = 0.3f; tum.splay = 0.4f;
 
     Rig r = RigLerp(RigLerp(g, air, st->air), tum, st->tumble);
+    if (st->freefall > 0.01f) {   // skydiving: belly down and arched with arms spread, or head down in a fast dive
+        Rig sky{}, dive{};
+        for (int k = 0; k < 2; k++) {
+            float fl = sinf(t * 13 + k * 2.1f) * 0.05f;   // limbs fluttering in the wind
+            sky.leg[k] = -0.3f + fl; sky.knee[k] = 1.0f; sky.foot[k] = 0.45f;
+            sky.arm[k] = 2.3f + fl; sky.elbow[k] = 1.2f;
+            dive.leg[k] = 0.02f + fl * 0.5f; dive.knee[k] = 0.08f; dive.foot[k] = 0.5f;
+            dive.arm[k] = 0.25f; dive.elbow[k] = 0.1f;
+        }
+        sky.splay = 1.15f; sky.lean = -0.25f; sky.headPitch = -0.6f; sky.pitch = 1.35f;
+        dive.splay = 0.2f; dive.pitch = 2.6f; dive.headPitch = -0.3f;
+        float d = Clamp((-p.vy - 45) / 15, 0, 1);   // faster than normal freefall: a head-down dive
+        Rig fall = RigLerp(sky, dive, d);
+        fall.bank = r.bank;
+        r = RigLerp(r, fall, st->freefall);
+    }
     if (st->crouch > 0.001f) {   // landing: knees and hips fold, feet stay planted
         float cr = st->crouch;
         for (int k = 0; k < 2; k++) { r.knee[k] += cr * 1.6f; r.leg[k] += cr * 0.8f; r.arm[k] += cr * 0.5f; r.elbow[k] += cr * 0.35f; }
@@ -2652,7 +2747,7 @@ static Rig AnimateRig(const Pose& p, AnimState* st) {
 
 // Bone transforms (rest pose to body space) and the body-to-world transform.
 static void PoseBones(const Pose& p, const Rig& r, Matrix* bone, Matrix& world) {
-    Matrix rot = MatrixMultiply(MatrixRotateZ(r.bank), MatrixRotateY(p.facing));   // bank into turns
+    Matrix rot = MatrixMultiply(MatrixMultiply(MatrixRotateZ(r.bank), MatrixRotateX(r.pitch)), MatrixRotateY(p.facing));   // bank into turns, tip forward to skydive
     if (p.tumbling) rot = MatrixMultiply(rot, MatrixRotate(p.tAxis, p.tAngle));
     bone[0] = MatrixRotateY(-r.twist * 0.5f);
     bone[1] = MatrixMultiply(AboutJoint(BodyLocal(J_WAIST), MatrixMultiply(MatrixRotateY(r.twist), MatrixRotateX(r.lean + r.breathe))), bone[0]);
@@ -2916,6 +3011,14 @@ static void DrawScene(bool withCharacter) {
             Ellipsoid(Vector3Add(o.pos, {0, bob, 0}), {0.6f, 0.6f, 0.6f}, {(unsigned char)(170 * pulse), 240, 255, 255}, P_GLOW);
             Ellipsoid(Vector3Add(o.pos, {0, bob, 0}), {1.1f, 1.1f, 1.1f}, {40, 110, 170, 255}, P_GLOW);
         }
+    // ---- creative blocks ----
+    if (Vector2Distance({pl.pos.x, pl.pos.z}, {vox::ORIGIN.x + vox::NX / 2, vox::ORIGIN.z + vox::NZ / 2}) < (depthPass ? 90.0f : 400.0f))
+        for (auto& row : vox::chunks)
+            for (auto& ch : row)
+                if (ch.has) {
+                    ch.model.materials[0].shader = depthPass ? depthSh : lit;
+                    DrawPart(ch.model, MatrixIdentity(), {1, 1, 1}, WHITE, P_VOXEL, 0);
+                }
     // ---- minigame props ----
     if (pl.level == LAVA_RISE) {   // the rising lava
         float top = lavaRiseY, h = top + 12;
@@ -3566,6 +3669,9 @@ int main(int argc, char** argv) {
     BuildScenery();
     LoadGhost();
     LoadMiniBests();
+    vox::savePath = SettingsDir() + "/creative.bin";
+    vox::Load();
+    vox::RebuildDirty(lit);
     {   // the golf holes, for the golf course shading
         float hv[12];
         for (int i = 0; i < 3; i++) {
@@ -3614,6 +3720,15 @@ int main(int argc, char** argv) {
     while (!WindowShouldClose() && !quit) {
         float frame = fminf(GetFrameTime(), 0.1f);
         animFrame++;
+        vox::RebuildDirty(lit);
+        {   // entering creative: first person with the mouse captured; leaving: back to normal, and save
+            static int lastLevel = -1;
+            if (pl.level != lastLevel) {
+                if (pl.level == CREATIVE) { shiftLock = true; DisableCursor(); camDist = 0.5f; camPitch = 0.1f; }
+                else if (lastLevel == CREATIVE) { shiftLock = false; EnableCursor(); camDist = 9; camPitch = 0.3f; vox::Save(); voxFly = false; }
+                lastLevel = pl.level;
+            }
+        }
         int sw = GetScreenWidth(), shh = GetScreenHeight();
         int rw = std::max(1, (int)(sw * cfg.renderScale)), rh = std::max(1, (int)(shh * cfg.renderScale));
         if (sw != curW || shh != curH || cfg.renderScale != curScale) {
@@ -3649,19 +3764,19 @@ int main(int argc, char** argv) {
         }
 
         // ---- input ----
-        if (!menuOpen && (IsKeyPressed(KEY_LEFT_SHIFT) || IsKeyPressed(KEY_RIGHT_SHIFT))) {
+        if (!menuOpen && pl.level != CREATIVE && (IsKeyPressed(KEY_LEFT_SHIFT) || IsKeyPressed(KEY_RIGHT_SHIFT))) {
             shiftLock = !shiftLock;
             if (shiftLock) DisableCursor(); else EnableCursor();
         }
         Vector2 md = GetMouseDelta();
         if (!menuOpen && (shiftLock || IsMouseButtonDown(MOUSE_BUTTON_RIGHT))) {
             camYaw -= md.x * 0.004f * cfg.sens;
-            camPitch = Clamp(camPitch + md.y * 0.004f * cfg.sens, -0.5f, 1.4f);
+            camPitch = Clamp(camPitch + md.y * 0.004f * cfg.sens, pl.level == CREATIVE ? -1.5f : -0.5f, pl.level == CREATIVE ? 1.5f : 1.4f);
         }
         if (!menuOpen) {
             if (IsKeyDown(KEY_LEFT)) camYaw += 2.2f * frame;
             if (IsKeyDown(KEY_RIGHT)) camYaw -= 2.2f * frame;
-            camDist = Clamp(camDist - GetMouseWheelMove(), 0.6f, 22.0f);
+            if (pl.level != CREATIVE) camDist = Clamp(camDist - GetMouseWheelMove(), 0.6f, 22.0f);
             if (IsKeyPressed(KEY_H)) showHelp = !showHelp;
             if (IsKeyPressed(KEY_G)) { showGhost = !showGhost; Toast(showGhost ? "Best-run ghost on" : "Best-run ghost off"); }
         }
@@ -3675,6 +3790,38 @@ int main(int argc, char** argv) {
         if (!alive) wish = {0, 0, 0};
         bool jumpHeld = alive && IsKeyDown(KEY_SPACE);
         owDive = alive && (pl.level == OPEN_WORLD || pl.level == SKY_DIVE) && !pl.grounded && (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_E));
+        if (pl.level == CREATIVE && !menuOpen) {   // creative: look with the mouse, build with its buttons
+            static float lastSpace = -1;
+            if (IsKeyPressed(KEY_F)) voxFly = !voxFly;
+            if (IsKeyPressed(KEY_SPACE)) { if (GetTime() - lastSpace < 0.3) voxFly = !voxFly; lastSpace = (float)GetTime(); }
+            voxUp = IsKeyDown(KEY_SPACE);
+            voxDown = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_C);
+            for (int k = 0; k < 10; k++) if (IsKeyPressed(k == 9 ? KEY_ZERO : KEY_ONE + k)) voxSel = k;
+            float wheel = GetMouseWheelMove();
+            if (wheel != 0) voxSel = (voxSel + (wheel < 0 ? 1 : 9)) % 10;
+            if (IsKeyPressed(KEY_V)) camDist = camDist < 1 ? 5.0f : 0.5f;
+            if (!shiftLock) { shiftLock = true; DisableCursor(); }
+            Vector3 eye = cam.position, look = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+            voxAim = vox::Raycast(eye, look, 7 + Vector3Distance(cam.position, cam.target), voxHit, voxBefore);
+            if (voxAim && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {   // break
+                unsigned char b = vox::Get(voxHit[0], voxHit[1], voxHit[2]);
+                vox::Set(voxHit[0], voxHit[1], voxHit[2], vox::AIR);
+                Burst(Vector3Add(vox::Corner(voxHit[0], voxHit[1], voxHit[2]), {0.5f, 0.5f, 0.5f}), 14, vox::SWATCH[b], 2.5f, 3, 0.07f, 0.6f, 14);
+                sfx::Play(sfx::LAND, 0.5f, 1.4f);
+            }
+            if (voxAim && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {   // place, unless it would be inside you
+                Vector3 c = Vector3Add(vox::Corner(voxBefore[0], voxBefore[1], voxBefore[2]), {0.5f, 0.5f, 0.5f});
+                bool inside = fabsf(c.x - pl.pos.x) < 0.5f + pl.half.x && fabsf(c.y - pl.pos.y) < 0.5f + pl.half.y && fabsf(c.z - pl.pos.z) < 0.5f + pl.half.z;
+                if (!inside && vox::In(voxBefore[0], voxBefore[1], voxBefore[2])) {
+                    vox::Set(voxBefore[0], voxBefore[1], voxBefore[2], (unsigned char)(vox::GRASS + voxSel));
+                    sfx::Play(sfx::STEP, 0.8f, 0.8f);
+                }
+            }
+            if (IsKeyPressed(KEY_R)) { pl.pos = pl.spawn; pl.vel = {0, 0, 0}; }
+            static float saveTimer = 0;
+            if ((saveTimer += frame) > 20) { vox::Save(); saveTimer = 0; }
+            jumpHeld = jumpHeld && !voxFly;
+        }
         if (pl.level == TARGET_THROW && !menuOpen) {   // A and D aim, hold Space for power, let go to throw
             throwAimYaw += ((float)IsKeyDown(KEY_A) - (float)IsKeyDown(KEY_D)) * 1.0f * frame;
             throwAimYaw = Clamp(throwAimYaw, -0.6f, 0.6f);
@@ -3725,7 +3872,7 @@ int main(int argc, char** argv) {
         if (alive && IsKeyPressed(KEY_SPACE)) pl.jumpBuf = 0.12f;
         if (alive && IsKeyPressed(KEY_R)) {   // R: back to the checkpoint; restarts a ski run; nothing to reset in golf or throwing
             if (pl.level == SKI) FullReset();
-            else if (pl.level != GOLF && pl.level != TARGET_THROW) Die();
+            else if (pl.level != GOLF && pl.level != TARGET_THROW && pl.level != CREATIVE) Die();
         }
         if (!menuOpen && pl.finished && IsKeyPressed(KEY_ENTER)) FullReset();
         if (!menuOpen && pl.level >= 0 && IsKeyPressed(KEY_L)) GoToLobby();
@@ -3766,6 +3913,7 @@ int main(int argc, char** argv) {
                                 : pl.level == GOLF ? TextFormat("Golf: hole %d of 3", golfHole + 1)
                                 : pl.level == SKI && !pl.finished ? "Skiing downhill"
                                 : IsMini(pl.level) ? TextFormat("Playing %s", levels[pl.level].name)
+                                : pl.level == CREATIVE ? "Building in Creative"
                                 : pl.finished ? TextFormat("Finished %s", levels[pl.level].name)
                                 : TextFormat("%s: stage %d of %d", levels[pl.level].name, pl.checkpoint, levels[pl.level].stages);
             std::string state = "Playing solo", party, secret;
@@ -3884,7 +4032,7 @@ int main(int argc, char** argv) {
 
         // ---- camera ----
         Vector3 target = Vector3Add(pl.pos, {0, 0.6f, 0});
-        if (shiftLock) target = Vector3Add(target, Vector3Scale(right, 0.9f));
+        if (shiftLock && pl.level != CREATIVE) target = Vector3Add(target, Vector3Scale(right, 0.9f));
         Vector3 back = {-fwd.x * cosf(camPitch), sinf(camPitch), -fwd.z * cosf(camPitch)};
         speedFx += (Clamp((pl.level == OPEN_WORLD || pl.level == SKI ? Vector3Length(pl.vel) - 14 : 0) / 45, 0, 1) - speedFx) * fminf(1.0f, frame * 4);
         if (pl.level == GOLF && golfMoving) { target = Vector3Add(golfBall, {0, 0.6f, 0}); back = Vector3Scale(back, 1.6f); }
@@ -3962,6 +4110,17 @@ int main(int argc, char** argv) {
         rlEnableDepthMask();
         rlEnableBackfaceCulling();
         DrawScene(!firstPerson);
+        if (pl.level == CREATIVE && voxAim) {   // outline the block you are pointing at
+            Vector3 c = Vector3Add(vox::Corner(voxHit[0], voxHit[1], voxHit[2]), {0.5f, 0.5f, 0.5f});
+            const float e = 0.505f, w = 0.025f;
+            Color ink = {12, 12, 12, 255};
+            for (int i = -1; i <= 1; i += 2)   // the twelve edges as thin bars
+                for (int j = -1; j <= 1; j += 2) {
+                    Box({c.x, c.y + i * e, c.z + j * e}, {1.03f, w, w}, ink, 0, P_PLASTIC);
+                    Box({c.x + i * e, c.y, c.z + j * e}, {w, 1.03f, w}, ink, 0, P_PLASTIC);
+                    Box({c.x + i * e, c.y + j * e, c.z}, {w, w, 1.03f}, ink, 0, P_PLASTIC);
+                }
+        }
         rlDisableDepthMask();
         BeginBlendMode(BLEND_ALPHA);
         DrawVolcanoSmoke();
@@ -4103,8 +4262,9 @@ int main(int argc, char** argv) {
             Text(rv.name.c_str(), sp2.x, sp2.y, 20, WHITE, true);
         }
 
-        float hudH = pl.level < 0 || pl.level == OPEN_WORLD || pl.level == GOLF || IsMini(pl.level) ? -10 : GhostBestTime() > 0 ? 118 : 92;
-        if (pl.level >= 0 && pl.level != OPEN_WORLD && pl.level != GOLF && !IsMini(pl.level)) {   // run timer, deaths and best time
+        bool noTimer = pl.level < 0 || pl.level == OPEN_WORLD || pl.level == GOLF || pl.level == CREATIVE || IsMini(pl.level);
+        float hudH = noTimer ? -10 : GhostBestTime() > 0 ? 118 : 92;
+        if (!noTimer) {   // run timer, deaths and best time
             DrawRectangleRounded({16, 16, 210, hudH}, 0.25f, 10, Fade(BLACK, 0.4f));
             Text(TextFormat("%d:%05.2f", mins, secs), 30, 24, 40, WHITE);
             Text(TextFormat("Deaths  %d", pl.deaths), 30, 72, 22, {255, 220, 220, 255});
@@ -4154,6 +4314,24 @@ int main(int argc, char** argv) {
                 Text("Power", sw / 2.0f, py - 30, 20, WHITE, true);
             }
             if (showHelp) Text("A/D  aim    hold Space  power, let go  swing    Q  club", sw / 2.0f, shh - 30.0f, 20, Fade(WHITE, 0.75f), true);
+        } else if (pl.level == CREATIVE) {   // crosshair, hotbar and help
+            float cxs = sw / 2.0f, cys = shh / 2.0f;
+            DrawRectangle((int)cxs - 10, (int)cys - 1, 20, 3, Fade(WHITE, 0.85f));
+            DrawRectangle((int)cxs - 1, (int)cys - 10, 3, 20, Fade(WHITE, 0.85f));
+            float slot = 54, hx = sw / 2.0f - slot * 5, hy = shh - 76.0f;
+            DrawRectangleRounded({hx - 8, hy - 8, slot * 10 + 16, slot + 16}, 0.2f, 8, Fade(BLACK, 0.45f));
+            for (int k = 0; k < 10; k++) {
+                Rectangle r = {hx + k * slot + 4, hy + 4, slot - 8, slot - 8};
+                DrawRectangleRec(r, vox::SWATCH[vox::GRASS + k]);
+                DrawRectangleLinesEx({r.x - 3, r.y - 3, r.width + 6, r.height + 6}, k == voxSel ? 4 : 1, k == voxSel ? WHITE : Fade(WHITE, 0.3f));
+                Text(TextFormat("%d", (k + 1) % 10), r.x + 3, r.y + 1, 16, Fade(BLACK, 0.7f));
+            }
+            Text(vox::NAMES[vox::GRASS + voxSel], sw / 2.0f, hy - 36, 26, WHITE, true);
+            DrawRectangleRounded({bx - 46, 14, bw + 92, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
+            Text("Creative", sw / 2.0f, 16, 30, levels[CREATIVE].color, true);
+            Text(voxFly ? "Flying" : "Building", sw / 2.0f, 52, 22, WHITE, true);
+            if (showHelp) Text("Left click break   Right click place   1-0 or wheel  block   F fly   V view   L lobby",
+                               sw / 2.0f, 104, 20, Fade(WHITE, 0.8f), true);
         } else if (IsMini(pl.level)) {   // minigame: its score and best
             const char* name = levels[pl.level].name;
             float best = miniBest[pl.level - LAVA_RISE];
@@ -4197,6 +4375,7 @@ int main(int argc, char** argv) {
                 if (i == OPEN_WORLD) Text("Run fast", sp3.x, sp3.y + 8, 20, WHITE, true);
                 if (i == GOLF) Text("3 holes", sp3.x, sp3.y + 8, 20, WHITE, true);
                 if (i == SKI && ghostTimes[i] <= 0) Text("Downhill", sp3.x, sp3.y + 8, 20, WHITE, true);
+                if (i == CREATIVE) Text("Build anything", sp3.x, sp3.y + 8, 20, WHITE, true);
                 if (IsMini(i)) Text(miniBest[i - LAVA_RISE] > 0 ? TextFormat("Best %d", (int)miniBest[i - LAVA_RISE]) : "Minigame", sp3.x, sp3.y + 8, 20, WHITE, true);
                 if (HasGhost(i) && ghostTimes[i] > 0) Text(TextFormat("Best %d:%05.2f", (int)ghostTimes[i] / 60, fmodf(ghostTimes[i], 60)), sp3.x, sp3.y + 8, 20, WHITE, true);
             }
@@ -4219,7 +4398,7 @@ int main(int argc, char** argv) {
                 Color c = rows[i].me ? Color{255, 230, 120, 255} : WHITE;
                 Text(rows[i].name.c_str(), lx + 14, y, 19, c);
                 int lv = rows[i].level;
-                const char* rt = lv < 0 ? "Lobby" : lv == OPEN_WORLD ? "Open world" : lv == GOLF ? "Golf" : IsMini(lv) ? levels[lv].name
+                const char* rt = lv < 0 ? "Lobby" : lv == OPEN_WORLD ? "Open world" : lv == GOLF ? "Golf" : IsMini(lv) || lv == CREATIVE ? levels[lv].name
                                : lv == SKI && !rows[i].fin ? "Skiing"
                                : rows[i].fin ? TextFormat("%s %d:%05.2f", levels[lv].name, (int)(rows[i].time / 60), fmodf(rows[i].time, 60))
                                : TextFormat("%s %d/%d", levels[lv].name, rows[i].stage, levels[lv].stages);
@@ -4244,9 +4423,9 @@ int main(int argc, char** argv) {
         splitTimer -= frame;
         if (splitTimer > 0) Text(splitText, sw / 2.0f, 152, 34, Fade(splitAhead ? Color{110, 255, 140, 255} : Color{255, 120, 110, 255}, fminf(1.0f, splitTimer * 2)), true);
         if (pl.dead > 0) Text("Respawning...", sw / 2.0f, shh / 2.0f - 20, 36, WHITE, true);
-        if (shiftLock) Text("Shift lock", 30, cfg.showFps ? 140.0f : 116.0f, 20, WHITE);
+        if (shiftLock && pl.level != CREATIVE) Text("Shift lock", 30, cfg.showFps ? 140.0f : 116.0f, 20, WHITE);
 
-        if (showHelp && !menuOpen) {
+        if (showHelp && !menuOpen && pl.level != CREATIVE) {
             DrawRectangleRounded({16, (float)shh - 160, 400, 144}, 0.15f, 10, Fade(BLACK, 0.4f));
             const char* lines[] = {"WASD  move", "Space  jump (hold to keep jumping)", "Right mouse  look around",
                                    "Shift  shift lock    Scroll  zoom", "R  reset   G  ghost   L  lobby   H  hide   Esc  menu"};
@@ -4495,6 +4674,7 @@ int main(int argc, char** argv) {
     UnloadModel(cube);
     UnloadModel(sphere);
     UnloadModel(tube);
+    vox::Save();
     if (sfx::ready) CloseAudioDevice();
     CloseWindow();
     return 0;

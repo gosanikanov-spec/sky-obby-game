@@ -31,6 +31,12 @@ push crates, ride conveyor belts and race your friends to the golden finish.
   - **Sweeper**: jump the spinning bars, which speed up, with a second joining later
   - **Sky Dive**: jump from 300 m, steer through rings and land on the bullseye
   - **Target Throw**: ten throws at a target that moves further away each time
+- **Creative**: a block-building mode on a floating island. Mouse to look, left click to
+  break, right click to place, 1-0 or the wheel to pick from ten blocks (grass, dirt,
+  stone, planks, log, bricks, sand, leaves, glass, lamp), F or a double tap of Space to
+  fly (Space up, Ctrl down), V for third person. Your build is saved
+- Skydiving: on long fast falls the player arches belly-down with arms spread, or dives
+  head-first when diving
 - Snappy obby-style movement, flings, and a character that falls apart when you die
 - A realistic human player model, bent at its joints every frame to walk, run, jump and
   tumble, with procedural skin, T-shirt, jeans, sneakers, hair and a face; it breaks
@@ -125,6 +131,7 @@ x86_64-w64-mingw32-g++ -std=c++17 -O2 main.cpp platform_win.cpp -o SkyObby.exe -
 | `main.cpp` | The game: level, physics, character, rendering, menu |
 | `body_mesh.h` | The player's body mesh |
 | `sound.h` | Sound effects and ambience, synthesized at startup |
+| `voxel.h` | Creative mode's blocks: storage, meshing, aiming, saving |
 | `net.h` | Multiplayer: server, client, game list, admin commands |
 | `portmap.h` | Opens a router port for internet play (UPnP / NAT-PMP) |
 | `discord.h` | Discord status and Join, through Discord's local connection |
