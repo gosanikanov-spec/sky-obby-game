@@ -38,8 +38,13 @@ push crates, ride conveyor belts and race your friends to the golden finish.
     show where they land; a near miss throws you, a direct hit ends it
   - **Coin Rush**: a minute to grab as many coins as you can over the floor and platforms
   - **Color Floor**: a colour is called; when the bar runs out every other tile drops
-  - **Basketball**: ten shots from different spots, A/D aim, hold Space for power;
-    shots from far away score 3
+  - **Basketball**: a two-minute half-court game against a defender. Dribble with WASD,
+    hold Space (or the left mouse button) to rise for a jumper and let go when the shot
+    meter reaches the green line: a perfect release always goes in, early or late ones
+    are graded and the defender's contest lowers your chances. Press Space while driving
+    at the rim to dunk (he can block it). Grab your misses for offensive rebounds; he can
+    steal the ball or take a rebound, and there is a 24-second shot clock. Three makes in
+    a row and you are on fire, with a bigger green window
 - **Creative**: a block-building mode on a floating island. Mouse to look, left click to
   break, right click to place, 1-0 or the wheel to pick from ten blocks (grass, dirt,
   stone, planks, log, bricks, sand, leaves, glass, lamp), F or a double tap of Space to
