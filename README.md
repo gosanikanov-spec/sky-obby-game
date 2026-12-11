@@ -25,6 +25,12 @@ push crates, ride conveyor belts and race your friends to the golden finish.
     The ball flies, bounces and rolls, slower in the rough; the lava costs a stroke
   - **Ski**: a downhill run through slalom gates and over jumps. A/D carve, S snowplows,
     W skates, Space jumps; a missed gate adds 2 seconds. Best time and ghost are saved
+- Five minigames, on the lobby's back row, each with a saved best score:
+  - **Lava Rise**: climb a spiral tower while the lava rises faster and faster
+  - **Falling Floor**: three floors of tiles that drop once you step on them; survive
+  - **Sweeper**: jump the spinning bars, which speed up, with a second joining later
+  - **Sky Dive**: jump from 300 m, steer through rings and land on the bullseye
+  - **Target Throw**: ten throws at a target that moves further away each time
 - Snappy obby-style movement, flings, and a character that falls apart when you die
 - A realistic human player model, bent at its joints every frame to walk, run, jump and
   tumble, with procedural skin, T-shirt, jeans, sneakers, hair and a face; it breaks

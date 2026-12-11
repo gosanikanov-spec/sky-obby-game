@@ -85,9 +85,10 @@ struct Platform {
     int level = -1;   // -1 the lobby, else the level it belongs to
     Vector3 pos{}, vel{};
     int fallState = 0;
+    bool stayGone = false;   // a falling tile that does not come back until the game restarts
     float fallTimer = 0;
 };
-struct Spinner { Vector3 c; float len, thick, height, omega, angle; };
+struct Spinner { Vector3 c; float len, thick, height, omega, angle; bool dynamic = false; };   // dynamic: speed changes, angle is integrated
 struct Pendulum { Vector3 pivot; float len, radius, amp, freq, phase, theta, omega; };
 struct Crate { Vector3 pos, vel, spawn, half; bool grounded; Vector3 groundVel; };
 struct Solid { Vector3 c, h, vel, belt; Kind kind; int src, idx; };
@@ -172,13 +173,21 @@ static void MoveAxis(Vector3& pos, Vector3 half, int axis, float d, int skipSrc,
 
 // The lobby and three levels share one world, side by side.
 struct Level { const char* name; int startPlat; int stages; Color color; Vector3 portal; };
-static const int OPEN_WORLD = 3, GOLF = 4, SKI = 5, NUM_LEVELS = 6;
+static const int OPEN_WORLD = 3, GOLF = 4, SKI = 5;
+static const int LAVA_RISE = 6, FALLING_FLOOR = 7, SWEEPER = 8, SKY_DIVE = 9, TARGET_THROW = 10, NUM_LEVELS = 11;
+static bool IsMini(int level) { return level >= LAVA_RISE; }
+static const float MINI_Z = -250;   // the minigame arenas sit in a row behind the lobby
 static Level levels[NUM_LEVELS] = {{"Easy", 0, 5, {80, 230, 120, 255}, {15, 0, -42}},     // +x is on your left as you face the courses
                                    {"Medium", 0, 8, {255, 190, 60, 255}, {9, 0, -42}},
                                    {"Hard", 0, 7, {255, 80, 60, 255}, {3, 0, -42}},
                                    {"Open World", 0, 0, {80, 200, 255, 255}, {-3, 0, -42}},
                                    {"Golf", 0, 0, {170, 255, 120, 255}, {-9, 0, -42}},
-                                   {"Ski", 0, 0, {225, 240, 255, 255}, {-15, 0, -42}}};
+                                   {"Ski", 0, 0, {225, 240, 255, 255}, {-15, 0, -42}},
+                                   {"Lava Rise", 0, 0, {255, 120, 40, 255}, {12, 0, -62}},
+                                   {"Falling Floor", 0, 0, {190, 120, 255, 255}, {6, 0, -62}},
+                                   {"Sweeper", 0, 0, {255, 230, 90, 255}, {0, 0, -62}},
+                                   {"Sky Dive", 0, 0, {120, 220, 255, 255}, {-6, 0, -62}},
+                                   {"Target Throw", 0, 0, {255, 110, 160, 255}, {-12, 0, -62}}};
 static bool HasGhost(int level) { return (level >= 0 && level < 3) || level == SKI; }
 static int lobbyPlat = 0, buildLevel = -1;
 static const Vector3 PORTAL_HALF = {1.4f, 1.9f, 0.45f};
@@ -355,7 +364,7 @@ static void BuildHard() {
 
 // The lobby: a grassy plaza with a portal to each level.
 static void BuildLobby() {
-    lobbyPlat = Add(0, 0, -52, 42, 1.2f, 22, NORMAL, C_MOSS, P_MOSSY);
+    lobbyPlat = Add(0, 0, -53, 42, 1.2f, 26, NORMAL, C_MOSS, P_MOSSY);   // courses ahead, minigames behind
     for (auto& l : levels) {   // portal frames: two pillars and a lintel
         Vector3 c = l.portal;
         Add(c.x - 1.85f, 5.0f, c.z, 0.7f, 5.0f, 0.7f, WALL, {150, 146, 138, 255});
@@ -364,8 +373,73 @@ static void BuildLobby() {
     }
 }
 
+// ---------- minigames ----------
+static float miniBest[5] = {0, 0, 0, 0, 0}, miniScore = 0, lavaRiseY = -14, miniStartY = 0;
+static int skyPad = -1, targetPlat = -1, sweepSpin[2] = {-1, -1};
+static std::vector<Vector3> skyRings;
+static std::vector<bool> skyRingHit;
+static int skyRingsHit = 0, throwIdx = 0;
+static Vector3 throwBall{}, throwVel{};
+static bool throwFlying = false, throwCharging = false;
+static float throwCharge = 0, throwAimYaw = 0, throwSwing = 0, throwWait = 0;
+static const float LAVA_X = 300, FLOOR_X = 150, SWEEP_X = 0, SKY_X = -150, THROW_X = -300;
+static const float SKY_TOP = 300;
+
+// Lava Rise: a spiral tower to climb while the lava comes up after you.
+static void BuildLavaRise() {
+    plats[levels[LAVA_RISE].startPlat = Add(LAVA_X, 2, MINI_Z - 12, 8, 1, 8, NORMAL, C_STONE)].cp = 0;   // beside the tower
+    Add(LAVA_X, 110, MINI_Z, 3, 108, 3, WALL, {90, 84, 80, 255}, P_ROCK);   // the core of the tower
+    for (int i = 0; i < 72; i++) {
+        float a = -PI / 2 + i * 0.55f, top = 2 + 1.5f * (i + 1);   // starts next to the start pad
+        bool rest = i % 12 == 11;
+        float sz = rest ? 4.0f : 2.6f;
+        Add(LAVA_X + cosf(a) * 7, top, MINI_Z + sinf(a) * 7, sz, 0.6f, sz, i == 71 ? GOAL : NORMAL, i == 71 ? C_GOLD : rest ? C_MOSS : C_STONE, rest ? P_MOSSY : -1);
+    }
+}
+// Falling Floor: three floors of tiles that drop once stepped on.
+static void BuildFallingFloor() {
+    Color cols[3] = {{120, 170, 255, 255}, {190, 120, 255, 255}, {255, 150, 90, 255}};
+    for (int layer = 0; layer < 3; layer++)
+        for (int j = 0; j < 9; j++)
+            for (int i = 0; i < 9; i++) {
+                int t = Add(FLOOR_X + (i - 4) * 2.35f, 24 - layer * 10.0f, MINI_Z + (j - 4) * 2.35f, 2.2f, 0.5f, 2.2f, FALLING, cols[layer], P_PLASTIC);
+                plats[t].stayGone = true;
+                if (layer == 0 && i == 4 && j == 4) levels[FALLING_FLOOR].startPlat = t;
+            }
+}
+// Sweeper: a round of spinning bars that keep speeding up.
+static void BuildSweeper() {
+    levels[SWEEPER].startPlat = Add(SWEEP_X, 4, MINI_Z, 22, 1, 22, NORMAL, C_STONE);
+    Add(SWEEP_X, 6.5f, MINI_Z, 1.2f, 2.5f, 1.2f, WALL, {120, 122, 128, 255}, P_METAL);
+    sweepSpin[0] = (int)spinners.size();
+    spinners.push_back({{SWEEP_X, 4.4f, MINI_Z}, 21, 0.45f, 0.45f, 1.3f, 0, true});
+    sweepSpin[1] = (int)spinners.size();
+    spinners.push_back({{SWEEP_X, 400, MINI_Z}, 21, 0.45f, 0.45f, -1.0f, PI / 2, true});   // waits up high until it joins
+}
+// Sky Dive: a platform high in the sky, rings on the way down, a target to land on.
+static void BuildSkyDive() {
+    levels[SKY_DIVE].startPlat = Add(SKY_X, SKY_TOP, MINI_Z, 8, 1, 8, NORMAL, C_STONE);
+    skyPad = Add(SKY_X, 4, MINI_Z + 60, 16, 1, 16, NORMAL, {205, 205, 210, 255}, P_METAL);
+    SetRandomSeed(31);
+    for (int i = 0; i < 10; i++) {
+        float t = (i + 1) / 11.0f;
+        skyRings.push_back({SKY_X + Rand(-12, 12), SKY_TOP - 30 - i * 25.0f, MINI_Z + 60 * t + Rand(-6, 6)});
+    }
+    skyRingHit.assign(skyRings.size(), false);
+}
+// Target Throw: ten throws at a target that moves further away each time.
+static void BuildTargetThrow() {
+    levels[TARGET_THROW].startPlat = Add(THROW_X, 4, MINI_Z, 8, 1, 8, NORMAL, C_STONE);
+    targetPlat = Add(THROW_X, 4, MINI_Z + 18, 10, 1, 10, NORMAL, {235, 235, 235, 255}, P_METAL);
+}
+
 static void BuildLevel() {
     buildLevel = -1; BuildLobby();
+    buildLevel = LAVA_RISE; BuildLavaRise();
+    buildLevel = FALLING_FLOOR; BuildFallingFloor();
+    buildLevel = SWEEPER; BuildSweeper();
+    buildLevel = SKY_DIVE; BuildSkyDive();
+    buildLevel = TARGET_THROW; BuildTargetThrow();
     buildLevel = 0; BuildEasy();
     buildLevel = 1; BuildMedium();
     buildLevel = 2; BuildHard();
@@ -405,8 +479,33 @@ static void Respawn() {
     pl.dead = 0;
 }
 
+static std::string MiniPath() { return SettingsDir() + "/minigames.cfg"; }
+static void SaveMiniBests() {
+    if (FILE* f = fopen(MiniPath().c_str(), "w")) {
+        for (float b : miniBest) fprintf(f, "%g\n", b);
+        fclose(f);
+    }
+}
+static void LoadMiniBests() {
+    if (FILE* f = fopen(MiniPath().c_str(), "r")) {
+        for (float& b : miniBest) if (fscanf(f, "%f", &b) != 1) break;
+        fclose(f);
+    }
+}
+static bool miniNewBest = false;
+// End a minigame round: keep the score, and the best if it is better.
+static void FinishMini() {
+    if (pl.finished || !IsMini(pl.level)) return;
+    if (pl.level == FALLING_FLOOR || pl.level == SWEEPER) miniScore = pl.time;   // survival time
+    pl.finished = true;
+    float& best = miniBest[pl.level - LAVA_RISE];
+    miniNewBest = miniScore > best && miniScore > 0;
+    if (miniNewBest) { best = miniScore; SaveMiniBests(); sfx::Play(sfx::GOAL, 0.8f); }
+}
+
 static void Die() {
-    if (pl.dead > 0 || pl.finished) return;
+    if (pl.finished) { Respawn(); return; }   // after the finish, falling just puts you back (it used to fall forever)
+    if (pl.dead > 0) return;
     pl.dead = RESPAWN_TIME;
     pl.deaths++;
     SpawnDebris(pl.pos, pl.facing, pl.vel, MyLook());
@@ -417,6 +516,7 @@ static void Die() {
         Burst(at, 25, {255, 200, 90, 255}, 2.5f, 16, 0.08f, 1.0f, 26, true);
         sfx::Play(sfx::SPLASH, 0.9f, Rand(0.9f, 1.1f));
     }
+    if (IsMini(pl.level) && pl.level != TARGET_THROW) FinishMini();   // in a minigame a fall ends the round
 }
 
 // ---------- open world state (its movement is further down) ----------
@@ -565,6 +665,16 @@ static void FullReset() {
     for (int& st : golfStrokes) st = 0;
     golfBall = {GOLF_CX + golfHoles[0].tee.x, golfHoles[0].teeH + BALL_R, GOLF_CZ + golfHoles[0].tee.y};
     golfRest = golfBall; golfVel = {0, 0, 0};
+    // minigames
+    miniScore = 0; miniNewBest = false; lavaRiseY = -14; miniStartY = pl.spawn.y;
+    skyRingsHit = 0; skyRingHit.assign(skyRings.size(), false);
+    throwIdx = 0; throwFlying = false; throwCharging = false; throwWait = 0; throwAimYaw = 0;
+    if (targetPlat >= 0) { plats[targetPlat].base.z = MINI_Z + 18; plats[targetPlat].pos = plats[targetPlat].base; }
+    if (sweepSpin[0] >= 0) {
+        spinners[sweepSpin[0]].omega = 1.3f; spinners[sweepSpin[0]].angle = 0;
+        spinners[sweepSpin[1]].c.y = 400; spinners[sweepSpin[1]].angle = PI / 2;
+    }
+    if (pl.level == SWEEPER) pl.spawn.z -= 7;   // start at the edge, clear of the bar and the pillar
     pl.facing = 0;
     pl.deaths = 0;
     pl.time = 0;
@@ -595,7 +705,11 @@ static void StepWorld() {
                 p.vel.y -= G * DT;
                 p.pos.y += p.vel.y * DT;
                 p.fallTimer -= DT;
-                if (p.fallTimer <= 0) { p.fallState = 0; p.pos = p.base; p.vel = {0, 0, 0}; }
+                if (p.stayGone && p.pos.y < p.base.y - 1.5f) p.fallTimer = 0;   // gone before it can carry you through the floors below
+                if (p.fallTimer <= 0) {
+                    if (p.stayGone) { p.fallState = 3; p.pos.y = -200; p.vel = {0, 0, 0}; }
+                    else { p.fallState = 0; p.pos = p.base; p.vel = {0, 0, 0}; }
+                }
             }
         } else if (p.amp > 0) {
             float s = worldTime * p.speed + p.phase;
@@ -603,7 +717,7 @@ static void StepWorld() {
             p.vel = Vector3Scale(p.axis, p.amp * p.speed * cosf(s));
         }
     }
-    for (auto& s : spinners) s.angle = fmodf(s.omega * worldTime, 2 * PI);
+    for (auto& s : spinners) s.angle = s.dynamic ? fmodf(s.angle + s.omega * DT, 2 * PI) : fmodf(s.omega * worldTime, 2 * PI);
     for (auto& q : pends) {
         q.theta = q.amp * sinf(worldTime * q.freq + q.phase);
         q.omega = q.amp * q.freq * cosf(worldTime * q.freq + q.phase);
@@ -1004,7 +1118,72 @@ static void StepGolf() {
     pl.facing = golfAimYaw - PI / 2;
 }
 
+// Target Throw: the player stands still and throws; the ball scores where it first lands on the target.
+static void StepThrow() {
+    Platform& tp = plats[targetPlat];
+    if (throwFlying) {
+        throwVel.y -= GOLF_G * DT;
+        throwBall = Vector3Add(throwBall, Vector3Scale(throwVel, DT));
+        float top = tp.pos.y + tp.size.y * 0.5f;
+        bool onTarget = fabsf(throwBall.x - tp.pos.x) <= tp.size.x * 0.5f && fabsf(throwBall.z - tp.pos.z) <= tp.size.z * 0.5f;
+        if (throwVel.y < 0 && throwBall.y - BALL_R <= top && throwBall.y > top - 1 && onTarget) {
+            float d = Vector2Distance({throwBall.x, throwBall.z}, {tp.pos.x, tp.pos.z});
+            int pts = d < 0.8f ? 50 : d < 2.0f ? 25 : d < 3.5f ? 10 : 5;
+            miniScore += pts;
+            OwPopup(pts == 50 ? "Bullseye!  +50" : TextFormat("+%d", pts));
+            sfx::Play(pts >= 25 ? sfx::CHECKPOINT : sfx::STEP, 0.7f, pts == 50 ? 1.3f : 1.6f);
+            Burst(throwBall, 20, {255, 255, 255, 255}, 3, 4, 0.05f, 0.6f, 10, true);
+            throwFlying = false; throwWait = 1.2f;
+        } else if (throwBall.y < KILL_Y) { OwPopup("Miss"); throwFlying = false; throwWait = 1.2f; }
+    } else if (throwWait > 0) {
+        throwWait -= DT;
+        if (throwWait <= 0) {   // next throw, with the target further away
+            throwIdx++;
+            if (throwIdx >= 10) FinishMini();
+            else { tp.base.z = MINI_Z + 18 + throwIdx * 4.0f; tp.pos = tp.base; }
+        }
+    }
+    Platform& start = plats[levels[TARGET_THROW].startPlat];
+    pl.pos = {start.pos.x, start.pos.y + start.size.y * 0.5f + pl.half.y, start.pos.z + 2};
+    pl.vel = {0, 0, 0}; pl.grounded = true;
+    pl.facing = throwAimYaw;
+}
+
+// The rules of each minigame, run after the player moves.
+static void StepMinigame() {
+    if (!IsMini(pl.level) || pl.finished || pl.dead > 0) return;
+    float t = pl.time;
+    if (pl.level == LAVA_RISE) {   // the lava speeds up as it climbs
+        lavaRiseY += (0.6f + t * 0.02f) * DT;
+        miniScore = fmaxf(miniScore, pl.pos.y - miniStartY);
+        if (pl.pos.y - pl.half.y < lavaRiseY) Die();
+    } else if (pl.level == SWEEPER) {   // the bar speeds up; a second one joins after 20 seconds
+        spinners[sweepSpin[0]].omega = 1.3f + t * 0.035f;
+        if (t > 20) { spinners[sweepSpin[1]].c.y = 4.4f; spinners[sweepSpin[1]].omega = -(1.0f + (t - 20) * 0.03f); }
+    } else if (pl.level == SKY_DIVE) {
+        pl.vel.y = fmaxf(pl.vel.y, owDive ? -70.0f : -40.0f);   // air resistance caps the fall
+        static float lastY = 0;
+        for (size_t i = 0; i < skyRings.size(); i++)
+            if (!skyRingHit[i] && lastY > skyRings[i].y && pl.pos.y <= skyRings[i].y &&
+                Vector2Distance({pl.pos.x, pl.pos.z}, {skyRings[i].x, skyRings[i].z}) < 4.5f) {
+                skyRingHit[i] = true; skyRingsHit++;
+                OwPopup(TextFormat("Ring!  %d", skyRingsHit));
+                sfx::Play(sfx::CHECKPOINT, 0.6f, 1.2f + skyRingsHit * 0.05f);
+                Burst(skyRings[i], 30, {120, 220, 255, 255}, 6, 3, 0.06f, 0.7f, 0, true);
+            }
+        lastY = pl.pos.y;
+        miniScore = skyRingsHit * 100.0f;
+        if (pl.grounded && pl.groundSrc == 0 && pl.groundIdx == skyPad) {   // landed: closer to the middle scores more
+            float d = Vector2Distance({pl.pos.x, pl.pos.z}, {plats[skyPad].pos.x, plats[skyPad].pos.z});
+            miniScore += fmaxf(0.0f, 400 - d * 50);
+            OwPopup(d < 1.5f ? "Bullseye!" : "Landed");
+            FinishMini();
+        }
+    }
+}
+
 static void StepPlayer(Vector3 wish, bool jumpHeld) {
+    if (pl.level == TARGET_THROW) { StepThrow(); return; }
     if (pl.level == OPEN_WORLD) { StepOpenWorld(wish, jumpHeld); return; }
     if (pl.level == SKI) { StepSki(jumpHeld); return; }
     if (pl.level == GOLF) { StepGolf(); return; }
@@ -1014,7 +1193,8 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
     bool input = wish.x != 0 || wish.z != 0;
 
     float accel = 0, tx = 0, tz = 0;
-    if (control && (pl.grounded || input)) { accel = ACCEL; tx = wish.x * WALK; tz = wish.z * WALK; }
+    if (control && pl.level == SKY_DIVE && !pl.grounded) { accel = 28; tx = wish.x * 16; tz = wish.z * 16; }   // gliding in a dive
+    else if (control && (pl.grounded || input)) { accel = ACCEL; tx = wish.x * WALK; tz = wish.z * WALK; }
     else if (control) accel = 20.0f;
     else if (pl.grounded) accel = 30.0f;
     float dx = tx - rx, dz = tz - rz, l = sqrtf(dx * dx + dz * dz), m = accel * DT;
@@ -1110,6 +1290,7 @@ static void StepPlayer(Vector3 wish, bool jumpHeld) {
     }
 
     CollideSpinners();
+    StepMinigame();
     CollidePendulums();
     if (pl.pos.y < KILL_Y) Die();
 }
@@ -2539,6 +2720,9 @@ static void DrawCharacter(const Pose& p, const Look& lk, int animId, int mode) {
     if (mode == SKI) {   // skiing stance: knees and hips bent, leaning forward, arms out front
         for (int k = 0; k < 2; k++) { r.knee[k] += 0.55f; r.leg[k] += 0.3f; r.arm[k] = 0.45f; r.elbow[k] = 0.7f; r.foot[k] = 0; }
         r.lean += 0.22f; r.splay = 0.25f; r.twist = 0; r.headYaw = 0;
+    } else if (mode == TARGET_THROW && animId == -1) {   // winding up over the shoulder, then the throw
+        if (throwCharging) { r.arm[0] = 2.7f; r.elbow[0] = 1.3f; r.twist = -0.4f; }
+        else if (throwSwing > 0) { float t = 1 - throwSwing; r.arm[0] = 2.7f - 2.4f * t; r.elbow[0] = 1.3f * (1 - t); r.twist = -0.4f + 0.9f * t; }
     } else if (mode == GOLF) {   // addressing the ball, and the swing: back, through, follow-through
         for (int k = 0; k < 2; k++) { r.knee[k] += 0.25f; r.leg[k] += 0.12f; r.arm[k] = 0.55f; r.elbow[k] = 0.15f; }
         r.lean += 0.35f; r.splay = 0.0f; r.headYaw = 0;
@@ -2650,7 +2834,7 @@ static void DrawVolcanoSmoke() {
 }
 
 static Pose MyPose() {
-    float amt = pl.level == SKI || pl.level == GOLF ? 0.0f : fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK);
+    float amt = pl.level == SKI || pl.level == GOLF || pl.level == TARGET_THROW ? 0.0f : fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK);
     return {pl.pos, pl.facing, pl.walk, amt,
             pl.vel.y, pl.grounded, pl.tumble > 0, pl.tumbleAxis, pl.tumbleAngle};
 }
@@ -2732,6 +2916,49 @@ static void DrawScene(bool withCharacter) {
             Ellipsoid(Vector3Add(o.pos, {0, bob, 0}), {0.6f, 0.6f, 0.6f}, {(unsigned char)(170 * pulse), 240, 255, 255}, P_GLOW);
             Ellipsoid(Vector3Add(o.pos, {0, bob, 0}), {1.1f, 1.1f, 1.1f}, {40, 110, 170, 255}, P_GLOW);
         }
+    // ---- minigame props ----
+    if (pl.level == LAVA_RISE) {   // the rising lava
+        float top = lavaRiseY, h = top + 12;
+        if (h > 0.1f) Box({LAVA_X, top - h / 2, MINI_Z}, {30, h, 30}, WHITE, 0, P_LAVA);
+    }
+    if (!depthPass && Vector2Distance({pl.pos.x, pl.pos.z}, {SKY_X, MINI_Z}) < 500) {
+        for (size_t i = 0; i < skyRings.size(); i++) {   // rings of light to fall through
+            Color c = skyRingHit[i] ? Color{90, 230, 120, 255} : Color{120, 220, 255, 255};
+            for (int k = 0; k < 28; k++) {
+                float a = k * 2 * PI / 28;
+                Ellipsoid(Vector3Add(skyRings[i], {cosf(a) * 4.5f, 0, sinf(a) * 4.5f}), {0.3f, 0.3f, 0.3f}, c, P_GLOW);
+            }
+        }
+        Vector3 pc = plats[skyPad].pos;
+        float pt = pc.y + plats[skyPad].size.y * 0.5f;
+        for (int k = 0; k < 4; k++) {   // landing target
+            float r = 6.5f - k * 1.6f;
+            Ellipsoid({pc.x, pt + 0.005f + k * 0.004f, pc.z}, {r, 0.01f, r}, k % 2 ? Color{240, 240, 240, 255} : Color{220, 40, 40, 255}, P_PLASTIC);
+        }
+    }
+    if (Vector2Distance({pl.pos.x, pl.pos.z}, {THROW_X, MINI_Z}) < 300) {
+        Vector3 tc = plats[targetPlat].pos;
+        float tt = tc.y + plats[targetPlat].size.y * 0.5f;
+        if (!depthPass)
+            for (int k = 0; k < 4; k++) {
+                float r = k == 0 ? 4.8f : k == 1 ? 3.5f : k == 2 ? 2.0f : 0.8f;
+                Color c = k == 3 ? Color{255, 210, 60, 255} : k % 2 ? Color{240, 240, 240, 255} : Color{220, 40, 40, 255};
+                Ellipsoid({tc.x, tt + 0.005f + k * 0.004f, tc.z}, {r, 0.01f, r}, c, P_PLASTIC);
+            }
+        if (pl.level == TARGET_THROW) {
+            if (throwFlying) Ellipsoid(throwBall, {0.15f, 0.15f, 0.15f}, {255, 110, 160, 255}, P_PLASTIC);
+            if (!depthPass && !throwFlying && throwWait <= 0 && !pl.finished) {   // where the throw will go
+                float power = throwCharging ? throwCharge : 0.5f, loft = 35 * DEG2RAD, sp = 9 + power * 20;
+                Vector3 v = {sinf(throwAimYaw) * cosf(loft) * sp, sinf(loft) * sp, cosf(throwAimYaw) * cosf(loft) * sp};
+                Vector3 b = Vector3Add(pl.pos, {0, 0.7f, 0});
+                for (int k = 0; k < 60; k++) {
+                    for (int sub = 0; sub < 4; sub++) { v.y -= GOLF_G / 120.0f; b = Vector3Add(b, Vector3Scale(v, 1 / 120.0f)); }
+                    if (b.y < tt - 2) break;
+                    if (k % 2 == 0) Ellipsoid(b, {0.05f, 0.05f, 0.05f}, {255, 255, 255, 255}, P_GLOW);
+                }
+            }
+        }
+    }
     if (!depthPass && volcano.meshCount) {
         Matrix m = MatrixMultiply(MatrixScale(VOLCANO_SCALE.x, VOLCANO_SCALE.y, VOLCANO_SCALE.z), MatrixTranslate(VOLCANO_POS.x, VOLCANO_POS.y, VOLCANO_POS.z));
         DrawPart(volcano, m, {1, 1, 1}, {96, 82, 74, 255}, P_VOLCANO, 0);
@@ -2866,7 +3093,7 @@ static net::PlayerState MyState() {
     s.facing = pl.facing; s.walk = pl.walk; s.vy = pl.vel.y;
     s.amt = MyPose().amt;
     s.tumbleAngle = pl.tumbleAngle; s.tax = pl.tumbleAxis.x; s.taz = pl.tumbleAxis.z;
-    s.flags = (pl.grounded ? 1 : 0) | (pl.tumble > 0 ? 2 : 0) | (pl.dead > 0 ? 4 : 0) | (pl.finished ? 8 : 0) | (((pl.level + 1) & 7) << 4);
+    s.flags = (pl.grounded ? 1 : 0) | (pl.tumble > 0 ? 2 : 0) | (pl.dead > 0 ? 4 : 0) | (pl.finished ? 8 : 0) | (((pl.level + 1) & 15) << 4);
     s.checkpoint = (uint8_t)pl.checkpoint;
     s.deaths = (uint16_t)pl.deaths;
     s.time = pl.time;
@@ -3200,7 +3427,8 @@ static void BuildScenery() {
             }
         }
     for (auto& p : plats) {
-        bool solid = p.amp == 0 && (p.kind == NORMAL || p.kind == CHECKPOINT || p.kind == GOAL) &&
+        bool spiral = p.level == LAVA_RISE && &p != &plats[levels[LAVA_RISE].startPlat];   // the tower's steps hang free
+        bool solid = !spiral && p.amp == 0 && (p.kind == NORMAL || p.kind == CHECKPOINT || p.kind == GOAL) &&
                      (p.pat == P_CONCRETE || p.pat == P_MOSSY || p.pat == P_GOLD);
         if (!solid) continue;
         float top = p.base.y + p.size.y * 0.5f;
@@ -3337,6 +3565,7 @@ int main(int argc, char** argv) {
     BuildLevel();
     BuildScenery();
     LoadGhost();
+    LoadMiniBests();
     {   // the golf holes, for the golf course shading
         float hv[12];
         for (int i = 0; i < 3; i++) {
@@ -3445,7 +3674,25 @@ int main(int argc, char** argv) {
         bool alive = pl.dead <= 0 && !pl.finished && !menuOpen;
         if (!alive) wish = {0, 0, 0};
         bool jumpHeld = alive && IsKeyDown(KEY_SPACE);
-        owDive = alive && pl.level == OPEN_WORLD && !pl.grounded && (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_E));
+        owDive = alive && (pl.level == OPEN_WORLD || pl.level == SKY_DIVE) && !pl.grounded && (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_E));
+        if (pl.level == TARGET_THROW && !menuOpen) {   // A and D aim, hold Space for power, let go to throw
+            throwAimYaw += ((float)IsKeyDown(KEY_A) - (float)IsKeyDown(KEY_D)) * 1.0f * frame;
+            throwAimYaw = Clamp(throwAimYaw, -0.6f, 0.6f);
+            if (!shiftLock && !IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) camYaw += atan2f(sinf(throwAimYaw - camYaw), cosf(throwAimYaw - camYaw)) * fminf(1.0f, 6 * frame);
+            bool ready = !throwFlying && throwWait <= 0 && !pl.finished;
+            if (ready && IsKeyPressed(KEY_SPACE)) { throwCharging = true; throwCharge = 0; }
+            if (throwCharging) throwCharge = fminf(1.0f, throwCharge + frame * 0.8f);
+            if (throwCharging && IsKeyReleased(KEY_SPACE) && ready) {
+                throwCharging = false;
+                float loft = 35 * DEG2RAD, speed = 9 + throwCharge * 20;
+                throwBall = Vector3Add(pl.pos, {0, 0.7f, 0});
+                throwVel = {sinf(throwAimYaw) * cosf(loft) * speed, sinf(loft) * speed, cosf(throwAimYaw) * cosf(loft) * speed};
+                throwFlying = true;
+                throwSwing = 1;
+                sfx::Play(sfx::JUMP, 0.6f, 1.4f);
+            }
+            jumpHeld = false;
+        }
         // skiing: A and D steer the skis, S snowplows, W skates
         skiTurn = alive && pl.level == SKI ? (float)(IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) - (float)(IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) : 0;
         skiBrake = alive && pl.level == SKI && (IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN));
@@ -3476,7 +3723,10 @@ int main(int argc, char** argv) {
             jumpHeld = false;
         }
         if (alive && IsKeyPressed(KEY_SPACE)) pl.jumpBuf = 0.12f;
-        if (alive && IsKeyPressed(KEY_R)) { if (pl.level == SKI) FullReset(); else Die(); }   // R restarts a ski run
+        if (alive && IsKeyPressed(KEY_R)) {   // R: back to the checkpoint; restarts a ski run; nothing to reset in golf or throwing
+            if (pl.level == SKI) FullReset();
+            else if (pl.level != GOLF && pl.level != TARGET_THROW) Die();
+        }
         if (!menuOpen && pl.finished && IsKeyPressed(KEY_ENTER)) FullReset();
         if (!menuOpen && pl.level >= 0 && IsKeyPressed(KEY_L)) GoToLobby();
 
@@ -3515,6 +3765,7 @@ int main(int argc, char** argv) {
                                 : pl.level == OPEN_WORLD ? "Running the open world"
                                 : pl.level == GOLF ? TextFormat("Golf: hole %d of 3", golfHole + 1)
                                 : pl.level == SKI && !pl.finished ? "Skiing downhill"
+                                : IsMini(pl.level) ? TextFormat("Playing %s", levels[pl.level].name)
                                 : pl.finished ? TextFormat("Finished %s", levels[pl.level].name)
                                 : TextFormat("%s: stage %d of %d", levels[pl.level].name, pl.checkpoint, levels[pl.level].stages);
             std::string state = "Playing solo", party, secret;
@@ -3586,7 +3837,7 @@ int main(int argc, char** argv) {
         toastTimer -= frame;
         if (pl.tumble > 0) { pl.tumble -= frame; pl.tumbleAngle += 13 * frame; } else pl.tumbleAngle = 0;
 
-        if (pl.level == SKI || pl.level == GOLF) {}   // these modes set the facing themselves
+        if (pl.level == SKI || pl.level == GOLF || pl.level == TARGET_THROW) {}   // these modes set the facing themselves
         else if (shiftLock) pl.facing = camYaw;
         else if (Vector3Length(wish) > 0) {
             float target = atan2f(wish.x, wish.z);
@@ -3600,6 +3851,7 @@ int main(int argc, char** argv) {
         }
         if (pl.grounded && hs > 0.3f && pl.level != SKI) pl.walk += fminf(hs, 13.0f) * frame * 1.75f;   // legs top out at a sprint
         golfSwing = fmaxf(0.0f, golfSwing - frame * 1.6f);
+        throwSwing = fmaxf(0.0f, throwSwing - frame * 2.5f);
 
         remoteViews.clear();
         if (client) {
@@ -3617,7 +3869,7 @@ int main(int argc, char** argv) {
                 v.dead = (s.flags & 4) != 0;
                 v.finished = (s.flags & 8) != 0;
                 v.checkpoint = s.checkpoint;
-                v.level = ((s.flags >> 4) & 7) - 1;
+                v.level = ((s.flags >> 4) & 15) - 1;
                 v.deaths = s.deaths;
                 v.time = s.time;
                 v.name = client->remotes[id].name;
@@ -3636,6 +3888,7 @@ int main(int argc, char** argv) {
         Vector3 back = {-fwd.x * cosf(camPitch), sinf(camPitch), -fwd.z * cosf(camPitch)};
         speedFx += (Clamp((pl.level == OPEN_WORLD || pl.level == SKI ? Vector3Length(pl.vel) - 14 : 0) / 45, 0, 1) - speedFx) * fminf(1.0f, frame * 4);
         if (pl.level == GOLF && golfMoving) { target = Vector3Add(golfBall, {0, 0.6f, 0}); back = Vector3Scale(back, 1.6f); }
+        if (pl.level == SKY_DIVE) speedFx += (Clamp((-pl.vel.y - 15) / 50, 0, 1) - speedFx) * fminf(1.0f, frame * 4);
         float camD = camDist + speedFx * 3;
         float frac = RayFraction(target, Vector3Add(target, Vector3Scale(back, camD)));
         float dist = fmaxf(0.4f, frac * camD - (frac < 1 ? 0.3f : 0));
@@ -3850,8 +4103,8 @@ int main(int argc, char** argv) {
             Text(rv.name.c_str(), sp2.x, sp2.y, 20, WHITE, true);
         }
 
-        float hudH = pl.level < 0 || pl.level == OPEN_WORLD || pl.level == GOLF ? -10 : GhostBestTime() > 0 ? 118 : 92;
-        if (pl.level >= 0 && pl.level != OPEN_WORLD && pl.level != GOLF) {   // run timer, deaths and best time
+        float hudH = pl.level < 0 || pl.level == OPEN_WORLD || pl.level == GOLF || IsMini(pl.level) ? -10 : GhostBestTime() > 0 ? 118 : 92;
+        if (pl.level >= 0 && pl.level != OPEN_WORLD && pl.level != GOLF && !IsMini(pl.level)) {   // run timer, deaths and best time
             DrawRectangleRounded({16, 16, 210, hudH}, 0.25f, 10, Fade(BLACK, 0.4f));
             Text(TextFormat("%d:%05.2f", mins, secs), 30, 24, 40, WHITE);
             Text(TextFormat("Deaths  %d", pl.deaths), 30, 72, 22, {255, 220, 220, 255});
@@ -3901,6 +4154,29 @@ int main(int argc, char** argv) {
                 Text("Power", sw / 2.0f, py - 30, 20, WHITE, true);
             }
             if (showHelp) Text("A/D  aim    hold Space  power, let go  swing    Q  club", sw / 2.0f, shh - 30.0f, 20, Fade(WHITE, 0.75f), true);
+        } else if (IsMini(pl.level)) {   // minigame: its score and best
+            const char* name = levels[pl.level].name;
+            float best = miniBest[pl.level - LAVA_RISE];
+            const char* score = pl.level == LAVA_RISE ? TextFormat("Height  %d m", (int)miniScore)
+                              : pl.level == FALLING_FLOOR || pl.level == SWEEPER ? TextFormat("Survived  %.1f s", pl.time)
+                              : pl.level == SKY_DIVE ? TextFormat("Rings  %d / %d", skyRingsHit, (int)skyRings.size())
+                              : TextFormat("Score  %d     throw %d / 10", (int)miniScore, std::min(throwIdx + 1, 10));
+            DrawRectangleRounded({bx - 46, 14, bw + 92, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
+            Text(name, sw / 2.0f, 16, 30, levels[pl.level].color, true);
+            Text(score, sw / 2.0f, 52, 22, WHITE, true);
+            if (best > 0) Text(TextFormat("Best  %d", (int)best), 30, 26, 24, {150, 215, 255, 255});
+            if (owPopupTimer > 0) Text(owPopup, sw / 2.0f, 110, 36, Fade({140, 230, 255, 255}, fminf(1.0f, owPopupTimer * 2)), true);
+            const char* help = pl.level == LAVA_RISE ? "Climb!  The lava keeps coming"
+                             : pl.level == FALLING_FLOOR ? "Tiles fall once you step on them. Stay up!"
+                             : pl.level == SWEEPER ? "Jump the bars. They keep speeding up"
+                             : pl.level == SKY_DIVE ? "Jump off, steer through the rings, land on the target.  Ctrl/E dive"
+                             : "A/D  aim    hold Space  power, let go  throw";
+            if (showHelp) Text(help, sw / 2.0f, shh - 30.0f, 20, Fade(WHITE, 0.75f), true);
+            if (throwCharging) {
+                float pw = 360, px = sw / 2.0f - pw / 2, py = shh - 90.0f;
+                DrawRectangleRounded({px - 6, py - 6, pw + 12, 32}, 0.4f, 8, Fade(BLACK, 0.5f));
+                DrawRectangleRounded({px, py, pw * throwCharge, 20}, 0.5f, 8, {255, 110, 160, 255});
+            }
         } else if (pl.level >= 0) {
             DrawRectangleRounded({bx - 16, 14, bw + 32, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
             Text(TextFormat("%s   stage %d / %d", levels[pl.level].name, stage, stages), sw / 2.0f, 20, 28, WHITE, true);
@@ -3911,7 +4187,7 @@ int main(int argc, char** argv) {
         } else {   // the lobby: names and best times over the portals
             DrawRectangleRounded({bx - 46, 14, bw + 92, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
             Text("Lobby", sw / 2.0f, 18, 30, WHITE, true);
-            Text("Walk into a portal to pick a level", sw / 2.0f, 54, 20, LIGHTGRAY, true);
+            Text("Levels ahead, minigames behind you", sw / 2.0f, 54, 20, LIGHTGRAY, true);
             Vector3 camF2 = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
             for (int i = 0; i < NUM_LEVELS; i++) {
                 Vector3 at = Vector3Add(levels[i].portal, {0, 6.7f, 0});
@@ -3921,6 +4197,7 @@ int main(int argc, char** argv) {
                 if (i == OPEN_WORLD) Text("Run fast", sp3.x, sp3.y + 8, 20, WHITE, true);
                 if (i == GOLF) Text("3 holes", sp3.x, sp3.y + 8, 20, WHITE, true);
                 if (i == SKI && ghostTimes[i] <= 0) Text("Downhill", sp3.x, sp3.y + 8, 20, WHITE, true);
+                if (IsMini(i)) Text(miniBest[i - LAVA_RISE] > 0 ? TextFormat("Best %d", (int)miniBest[i - LAVA_RISE]) : "Minigame", sp3.x, sp3.y + 8, 20, WHITE, true);
                 if (HasGhost(i) && ghostTimes[i] > 0) Text(TextFormat("Best %d:%05.2f", (int)ghostTimes[i] / 60, fmodf(ghostTimes[i], 60)), sp3.x, sp3.y + 8, 20, WHITE, true);
             }
         }
@@ -3942,7 +4219,7 @@ int main(int argc, char** argv) {
                 Color c = rows[i].me ? Color{255, 230, 120, 255} : WHITE;
                 Text(rows[i].name.c_str(), lx + 14, y, 19, c);
                 int lv = rows[i].level;
-                const char* rt = lv < 0 ? "Lobby" : lv == OPEN_WORLD ? "Open world" : lv == GOLF ? "Golf"
+                const char* rt = lv < 0 ? "Lobby" : lv == OPEN_WORLD ? "Open world" : lv == GOLF ? "Golf" : IsMini(lv) ? levels[lv].name
                                : lv == SKI && !rows[i].fin ? "Skiing"
                                : rows[i].fin ? TextFormat("%s %d:%05.2f", levels[lv].name, (int)(rows[i].time / 60), fmodf(rows[i].time, 60))
                                : TextFormat("%s %d/%d", levels[lv].name, rows[i].stage, levels[lv].stages);
@@ -3979,7 +4256,14 @@ int main(int argc, char** argv) {
         if (pl.finished && !menuOpen) {
             float w = 520, h = 270, x = sw / 2.0f - w / 2, y = shh / 2.0f - h / 2;
             DrawRectangleRounded({x, y, w, h}, 0.15f, 10, Fade(BLACK, 0.7f));
-            if (pl.level == GOLF) {
+            if (IsMini(pl.level)) {
+                int sc = (int)(pl.level == FALLING_FLOOR || pl.level == SWEEPER ? pl.time : miniScore);
+                const char* what = pl.level == LAVA_RISE ? "m high" : pl.level == FALLING_FLOOR || pl.level == SWEEPER ? "seconds" : "points";
+                Text(pl.level == LAVA_RISE && miniScore > 100 ? "You reached the top!" : "Game over", sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
+                Text(TextFormat("%d %s", sc, what), sw / 2.0f, y + 110, 30, WHITE, true);
+                if (miniNewBest) Text("New best!", sw / 2.0f, y + 155, 28, {120, 220, 255, 255}, true);
+                else Text(TextFormat("Best %d", (int)miniBest[pl.level - LAVA_RISE]), sw / 2.0f, y + 155, 26, {150, 215, 255, 255}, true);
+            } else if (pl.level == GOLF) {
                 int total = golfStrokes[0] + golfStrokes[1] + golfStrokes[2], par = golfHoles[0].par + golfHoles[1].par + golfHoles[2].par;
                 Text("Course complete!", sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
                 Text(TextFormat("Strokes %d   (par %d)", total, par), sw / 2.0f, y + 110, 28, WHITE, true);
@@ -3997,7 +4281,7 @@ int main(int argc, char** argv) {
         if (menuOpen) {
             ui.Begin();
             DrawRectangle(0, 0, sw, shh, Fade(BLACK, 0.45f));
-            float W = 860, H = 620, X = sw / 2.0f - W / 2, Y = std::max(8.0f, shh / 2.0f - H / 2);
+            float W = 860, H = 660, X = sw / 2.0f - W / 2, Y = std::max(8.0f, shh / 2.0f - H / 2);
             DrawRectangleRounded({X, Y, W, H}, 0.06f, 10, {22, 25, 32, 240});
             ui.Label("Paused", X + 24, Y + 20, 32);
             bool admin = client && client->connected && client->isAdmin;
