@@ -175,22 +175,33 @@ static void MoveAxis(Vector3& pos, Vector3 half, int axis, float d, int skipSrc,
 
 // The lobby and three levels share one world, side by side.
 struct Level { const char* name; int startPlat; int stages; Color color; Vector3 portal; };
+// The lobby hall: centre (z), half sizes and roof height.
+static const float LOBBY_CZ = -55, LOBBY_HX = 33, LOBBY_HZ = 20, LOBBY_ROOF = 9;
+static const float FRONT_Z = LOBBY_CZ + LOBBY_HZ - 3, BACK_Z = LOBBY_CZ - LOBBY_HZ + 3;   // the two rows of portals
 static const int OPEN_WORLD = 3, GOLF = 4, SKI = 5;
-static const int LAVA_RISE = 6, FALLING_FLOOR = 7, SWEEPER = 8, SKY_DIVE = 9, TARGET_THROW = 10, CREATIVE = 11, NUM_LEVELS = 12;
-static bool IsMini(int level) { return level >= LAVA_RISE && level <= TARGET_THROW; }
+static const int LAVA_RISE = 6, FALLING_FLOOR = 7, SWEEPER = 8, SKY_DIVE = 9, TARGET_THROW = 10, CREATIVE = 11;
+static const int BOUNCE_CLIMB = 12, METEOR = 13, COIN_RUSH = 14, COLOR_FLOOR = 15, BASKETBALL = 16, NUM_LEVELS = 17;
+static bool IsMini(int level) { return (level >= LAVA_RISE && level <= TARGET_THROW) || (level >= BOUNCE_CLIMB && level <= BASKETBALL); }
+static int MiniIndex(int level) { return level <= TARGET_THROW ? level - LAVA_RISE : level - BOUNCE_CLIMB + 5; }   // slot in the best scores
+static bool IsThrowGame(int level) { return level == TARGET_THROW || level == BASKETBALL; }
 static const float MINI_Z = -250;   // the minigame arenas sit in a row behind the lobby
-static Level levels[NUM_LEVELS] = {{"Easy", 0, 5, {80, 230, 120, 255}, {15, 0, -42}},     // +x is on your left as you face the courses
-                                   {"Medium", 0, 8, {255, 190, 60, 255}, {9, 0, -42}},
-                                   {"Hard", 0, 7, {255, 80, 60, 255}, {3, 0, -42}},
-                                   {"Open World", 0, 0, {80, 200, 255, 255}, {-3, 0, -42}},
-                                   {"Golf", 0, 0, {170, 255, 120, 255}, {-9, 0, -42}},
-                                   {"Ski", 0, 0, {225, 240, 255, 255}, {-15, 0, -42}},
-                                   {"Lava Rise", 0, 0, {255, 120, 40, 255}, {12, 0, -62}},
-                                   {"Falling Floor", 0, 0, {190, 120, 255, 255}, {6, 0, -62}},
-                                   {"Sweeper", 0, 0, {255, 230, 90, 255}, {0, 0, -62}},
-                                   {"Sky Dive", 0, 0, {120, 220, 255, 255}, {-6, 0, -62}},
-                                   {"Target Throw", 0, 0, {255, 110, 160, 255}, {-12, 0, -62}},
-                                   {"Creative", 0, 0, {130, 220, 90, 255}, {18, 0, -62}}};
+static Level levels[NUM_LEVELS] = {{"Easy", 0, 5, {80, 230, 120, 255}, {20, 0, FRONT_Z}},     // +x is on your left as you face the courses
+                                   {"Medium", 0, 8, {255, 190, 60, 255}, {12, 0, FRONT_Z}},
+                                   {"Hard", 0, 7, {255, 80, 60, 255}, {4, 0, FRONT_Z}},
+                                   {"Open World", 0, 0, {80, 200, 255, 255}, {-4, 0, FRONT_Z}},
+                                   {"Golf", 0, 0, {170, 255, 120, 255}, {-12, 0, FRONT_Z}},
+                                   {"Ski", 0, 0, {225, 240, 255, 255}, {-20, 0, FRONT_Z}},
+                                   {"Lava Rise", 0, 0, {255, 120, 40, 255}, {30, 0, BACK_Z}},
+                                   {"Falling Floor", 0, 0, {190, 120, 255, 255}, {24, 0, BACK_Z}},
+                                   {"Sweeper", 0, 0, {255, 230, 90, 255}, {18, 0, BACK_Z}},
+                                   {"Sky Dive", 0, 0, {120, 220, 255, 255}, {12, 0, BACK_Z}},
+                                   {"Target Throw", 0, 0, {255, 110, 160, 255}, {6, 0, BACK_Z}},
+                                   {"Creative", 0, 0, {130, 220, 90, 255}, {0, 0, BACK_Z}},
+                                   {"Bounce Climb", 0, 0, {255, 90, 220, 255}, {-6, 0, BACK_Z}},
+                                   {"Meteor Shower", 0, 0, {255, 140, 60, 255}, {-12, 0, BACK_Z}},
+                                   {"Coin Rush", 0, 0, {255, 215, 70, 255}, {-18, 0, BACK_Z}},
+                                   {"Color Floor", 0, 0, {120, 255, 200, 255}, {-24, 0, BACK_Z}},
+                                   {"Basketball", 0, 0, {255, 150, 70, 255}, {-30, 0, BACK_Z}}};
 static bool HasGhost(int level) { return (level >= 0 && level < 3) || level == SKI; }
 static int lobbyPlat = 0, buildLevel = -1;
 static const Vector3 PORTAL_HALF = {1.4f, 1.9f, 0.45f};
@@ -367,7 +378,7 @@ static void BuildHard() {
 
 // The lobby: a grassy plaza with a portal to each level.
 static void BuildLobby() {
-    lobbyPlat = Add(0, 0, -53, 42, 1.2f, 26, NORMAL, {40, 44, 52, 255}, P_TECH);   // courses ahead, minigames behind
+    lobbyPlat = Add(0, 0, LOBBY_CZ, LOBBY_HX * 2, 1.2f, LOBBY_HZ * 2, NORMAL, {40, 44, 52, 255}, P_TECH);   // modes ahead, minigames behind
     for (auto& l : levels) {   // portal frames: two pillars and a lintel
         Vector3 c = l.portal;
         Add(c.x - 1.85f, 5.0f, c.z, 0.7f, 5.0f, 0.7f, WALL, {58, 62, 72, 255}, P_METAL);
@@ -376,26 +387,26 @@ static void BuildLobby() {
     }
     // the hall: solid lower and upper walls around a band of windows, a roof, and columns
     const Color wallC = {46, 50, 58, 255};
-    const float W = 21.3f, Z0 = -66.3f, Z1 = -39.7f, ROOF = 9.0f;
+    const float W = LOBBY_HX + 0.3f, Z0 = LOBBY_CZ - LOBBY_HZ - 0.3f, Z1 = LOBBY_CZ + LOBBY_HZ + 0.3f;
     for (float x : {-W, W}) {
-        Add(x, 3.0f, -53, 0.6f, 3.0f, 27.2f, WALL, wallC, P_METAL);                    // below the windows
-        Add(x, ROOF, -53, 0.6f, ROOF - 7.5f, 27.2f, WALL, wallC, P_METAL);              // above them
+        Add(x, 3.0f, LOBBY_CZ, 0.6f, 3.0f, LOBBY_HZ * 2 + 1.2f, WALL, wallC, P_METAL);                  // below the windows
+        Add(x, LOBBY_ROOF, LOBBY_CZ, 0.6f, LOBBY_ROOF - 7.5f, LOBBY_HZ * 2 + 1.2f, WALL, wallC, P_METAL);  // above them
     }
     for (float z : {Z0, Z1}) {
-        Add(0, 3.0f, z, 43.2f, 3.0f, 0.6f, WALL, wallC, P_METAL);
-        Add(0, ROOF, z, 43.2f, ROOF - 7.5f, 0.6f, WALL, wallC, P_METAL);
+        Add(0, 3.0f, z, LOBBY_HX * 2 + 1.2f, 3.0f, 0.6f, WALL, wallC, P_METAL);
+        Add(0, LOBBY_ROOF, z, LOBBY_HX * 2 + 1.2f, LOBBY_ROOF - 7.5f, 0.6f, WALL, wallC, P_METAL);
     }
-    for (float x = -18; x <= 18; x += 6)   // window frames
+    for (float x = -LOBBY_HX + 6; x <= LOBBY_HX - 6; x += 6)   // window frames
         for (float z : {Z0, Z1}) Add(x, 7.5f, z, 0.35f, 4.5f, 0.6f, WALL, wallC, P_METAL);
-    for (float z = -61; z <= -45; z += 8)
+    for (float z = LOBBY_CZ - LOBBY_HZ + 6; z <= LOBBY_CZ + LOBBY_HZ - 6; z += 7)
         for (float x : {-W, W}) Add(x, 7.5f, z, 0.6f, 4.5f, 0.35f, WALL, wallC, P_METAL);
-    plats[Add(0, ROOF + 0.6f, -53, 43.8f, 0.6f, 27.8f, WALL, {40, 44, 52, 255}, P_METAL)].noShadow = true;   // the roof
-    for (float x : {-19.0f, 19.0f})   // columns at the corners, floor to roof
-        for (float z : {-64.5f, -41.5f}) Add(x, ROOF, z, 0.9f, ROOF, 0.9f, WALL, {50, 54, 62, 255}, P_METAL);
+    plats[Add(0, LOBBY_ROOF + 0.6f, LOBBY_CZ, LOBBY_HX * 2 + 1.8f, 0.6f, LOBBY_HZ * 2 + 1.8f, WALL, {40, 44, 52, 255}, P_METAL)].noShadow = true;   // the roof
+    for (float x : {-LOBBY_HX + 2, LOBBY_HX - 2})   // columns, floor to roof
+        for (float z : {LOBBY_CZ - LOBBY_HZ + 1.5f, LOBBY_CZ, LOBBY_CZ + LOBBY_HZ - 1.5f}) Add(x, LOBBY_ROOF, z, 0.9f, LOBBY_ROOF, 0.9f, WALL, {50, 54, 62, 255}, P_METAL);
 }
 
 // ---------- minigames ----------
-static float miniBest[5] = {0, 0, 0, 0, 0}, miniScore = 0, lavaRiseY = -14, miniStartY = 0;
+static float miniBest[10] = {}, miniScore = 0, lavaRiseY = -14, miniStartY = 0;
 static int skyPad = -1, targetPlat = -1, sweepSpin[2] = {-1, -1};
 static std::vector<Vector3> skyRings;
 static std::vector<bool> skyRingHit;
@@ -454,8 +465,91 @@ static void BuildTargetThrow() {
     targetPlat = Add(THROW_X, 4, MINI_Z + 18, 10, 1, 10, NORMAL, {235, 235, 235, 255}, P_METAL);
 }
 
+// ---- the second row of minigames ----
+static const float MINI_Z2 = -350, BOUNCE_X = 300, METEOR_X = 150, COIN_X = 0, COLOR_X = -150, HOOP_X = -300;
+struct Meteor { Vector3 target; float y, speed; };
+static std::vector<Meteor> meteors;
+static float meteorTimer = 0;
+static std::vector<Vector3> coinSpots, coins;
+static std::vector<int> colorTiles;   // platform index of each Color Floor tile
+static std::vector<int> tileColor;
+static int colorTarget = 0, colorPhase = 0, colorRound = 0;
+static float colorTimer = 0;
+static const Color PALETTE[5] = {{235, 60, 60, 255}, {250, 210, 50, 255}, {70, 200, 90, 255}, {60, 130, 240, 255}, {170, 90, 230, 255}};
+static const char* PALETTE_NAMES[5] = {"Red", "Yellow", "Green", "Blue", "Purple"};
+static int courtPlat = -1;
+static float throwBaseYaw = 0;
+static Vector3 hoopRim{};
+
+// Bounce Climb: pads spiralling up into the sky, each one launching you to the next.
+static void BuildBounceClimb() {
+    levels[BOUNCE_CLIMB].startPlat = Add(BOUNCE_X, 2, MINI_Z2 - 12, 7, 1, 7, NORMAL, C_STONE);
+    float top = 1.5f;
+    for (int i = 0; i < 22; i++, top += 7) {
+        float a = -PI / 2 + i * 0.85f;
+        Add(BOUNCE_X + cosf(a) * 5, top, MINI_Z2 + sinf(a) * 5, 3, 0.4f, 3, BOUNCE, C_PINK);
+    }
+    float a = -PI / 2 + 22 * 0.85f;
+    Add(BOUNCE_X + cosf(a) * 5, top, MINI_Z2 + sinf(a) * 5, 6, 0.6f, 6, GOAL, C_GOLD);
+}
+// Meteor Shower: an open arena that meteors keep hitting.
+static void BuildMeteor() { levels[METEOR].startPlat = Add(METEOR_X, 4, MINI_Z2, 22, 1, 22, NORMAL, C_STONE); }
+// Coin Rush: a floor and raised platforms to run over, collecting coins.
+static void BuildCoinRush() {
+    levels[COIN_RUSH].startPlat = Add(COIN_X, 4, MINI_Z2, 26, 1, 26, NORMAL, C_STONE);
+    struct B { float x, top, z, s; } boxes[] = {{-7, 6, -7, 5}, {7, 6, -7, 5}, {-7, 6, 7, 5}, {7, 6, 7, 5}, {0, 8.5f, 0, 4},
+                                                {0, 5, -7, 2.5f}, {0, 5, 7, 2.5f}, {-7, 5, 0, 2.5f}, {7, 5, 0, 2.5f}};
+    for (auto& b : boxes) Add(COIN_X + b.x, b.top, MINI_Z2 + b.z, b.s, b.top - 4, b.s, NORMAL, C_STONE);
+    for (auto& b : boxes)   // coin spots on each box, and around the floor
+        for (int k = 0; k < 3; k++) coinSpots.push_back({COIN_X + b.x + Rand(-b.s, b.s) * 0.3f, b.top + 0.9f, MINI_Z2 + b.z + Rand(-b.s, b.s) * 0.3f});
+    for (int k = 0; k < 30; k++) {
+        float x = Rand(-12, 12), z = Rand(-12, 12);
+        bool free = true;
+        for (auto& b : boxes) if (fabsf(x - b.x) < b.s / 2 + 0.6f && fabsf(z - b.z) < b.s / 2 + 0.6f) free = false;
+        if (free) coinSpots.push_back({COIN_X + x, 4.9f, MINI_Z2 + z});
+    }
+}
+// Color Floor: 8 x 8 coloured tiles; when the time runs out, every tile not of the called colour drops.
+static void BuildColorFloor() {
+    for (int j = 0; j < 8; j++)
+        for (int i = 0; i < 8; i++) colorTiles.push_back(Add(COLOR_X + (i - 3.5f) * 2.7f, 4, MINI_Z2 + (j - 3.5f) * 2.7f, 2.6f, 0.6f, 2.6f, NORMAL, WHITE, P_PLASTIC));
+    levels[COLOR_FLOOR].startPlat = colorTiles[27];
+    tileColor.assign(colorTiles.size(), 0);
+}
+// Basketball: a wooden court and a hoop at one end.
+static void BuildBasketball() {
+    courtPlat = levels[BASKETBALL].startPlat = Add(HOOP_X, 4, MINI_Z2, 14, 1, 20, NORMAL, {170, 116, 70, 255}, P_WOOD);
+    hoopRim = {HOOP_X, 4 + 3.05f, MINI_Z2 + 8};
+    Add(HOOP_X, 4 + 4.1f, MINI_Z2 + 8.75f, 1.8f, 1.05f, 0.08f, WALL, {240, 240, 240, 255}, P_PLASTIC);   // backboard
+    Add(HOOP_X, 4 + 4.0f, MINI_Z2 + 8.85f, 0.2f, 4.0f, 0.12f, WALL, {60, 62, 68, 255}, P_METAL);          // pole
+}
+
+static void ColorFloorRound() {   // new colours and a new colour to find
+    for (size_t k = 0; k < colorTiles.size(); k++) {
+        tileColor[k] = GetRandomValue(0, 4);
+        plats[colorTiles[k]].color = PALETTE[tileColor[k]];
+        plats[colorTiles[k]].pos = plats[colorTiles[k]].base;
+    }
+    colorTarget = GetRandomValue(0, 4);
+    for (int k = 0; k < 4; k++) { int t = GetRandomValue(0, (int)colorTiles.size() - 1); tileColor[t] = colorTarget; plats[colorTiles[t]].color = PALETTE[colorTarget]; }
+    colorPhase = 0;
+    colorTimer = fmaxf(1.4f, 4.0f - colorRound * 0.25f);
+}
+static void HoopShot() {   // put the player at the next spot, facing the hoop
+    float d = 3.5f + (throwIdx % 5) * 1.3f, a = -0.6f + fmodf(throwIdx * 0.37f, 1.2f);
+    Vector3 spot = {hoopRim.x + sinf(a) * d, 0, hoopRim.z - cosf(a) * d};
+    throwBaseYaw = throwAimYaw = atan2f(hoopRim.x - spot.x, hoopRim.z - spot.z);
+    plats[courtPlat].cp = 0;
+    pl.pos = {spot.x, 4.5f + pl.half.y, spot.z};
+}
+
 static void BuildLevel() {
     buildLevel = -1; BuildLobby();
+    buildLevel = BOUNCE_CLIMB; BuildBounceClimb();
+    buildLevel = METEOR; BuildMeteor();
+    buildLevel = COIN_RUSH; BuildCoinRush();
+    buildLevel = COLOR_FLOOR; BuildColorFloor();
+    buildLevel = BASKETBALL; BuildBasketball();
     buildLevel = LAVA_RISE; BuildLavaRise();
     buildLevel = FALLING_FLOOR; BuildFallingFloor();
     buildLevel = SWEEPER; BuildSweeper();
@@ -517,9 +611,11 @@ static bool miniNewBest = false;
 // End a minigame round: keep the score, and the best if it is better.
 static void FinishMini() {
     if (pl.finished || !IsMini(pl.level)) return;
-    if (pl.level == FALLING_FLOOR || pl.level == SWEEPER) miniScore = pl.time;   // survival time
+    if (pl.level == FALLING_FLOOR || pl.level == SWEEPER || pl.level == METEOR) miniScore = pl.time;   // survival time
     pl.finished = true;
-    float& best = miniBest[pl.level - LAVA_RISE];
+    if (pl.level == COLOR_FLOOR) for (int k : colorTiles) plats[k].pos = plats[k].base;   // the floor comes back for the finish screen
+    meteors.clear();
+    float& best = miniBest[MiniIndex(pl.level)];
     miniNewBest = miniScore > best && miniScore > 0;
     if (miniNewBest) { best = miniScore; SaveMiniBests(); sfx::Play(sfx::GOAL, 0.8f); }
 }
@@ -537,7 +633,7 @@ static void Die() {
         Burst(at, 25, {255, 200, 90, 255}, 2.5f, 16, 0.08f, 1.0f, 26, true);
         sfx::Play(sfx::SPLASH, 0.9f, Rand(0.9f, 1.1f));
     }
-    if (IsMini(pl.level) && pl.level != TARGET_THROW) FinishMini();   // in a minigame a fall ends the round
+    if (IsMini(pl.level) && !IsThrowGame(pl.level)) FinishMini();   // in a minigame a fall ends the round
 }
 
 // ---------- open world state (its movement is further down) ----------
@@ -678,7 +774,7 @@ static void FullReset() {
     pl.spawn = pl.level == OPEN_WORLD ? owStart
              : pl.level == SKI ? Vector3{SKI_CX, SkiHeight(SKI_CX, SKI_CZ - 280) + pl.half.y + 0.05f, SKI_CZ - 280}
              : pl.level == GOLF ? Vector3{GOLF_CX + golfHoles[0].tee.x - 1, golfHoles[0].teeH + pl.half.y + 0.05f, GOLF_CZ + golfHoles[0].tee.y}
-             : pl.level >= 0 ? SpawnOn(plats[levels[pl.level].startPlat]) : Vector3{6, 0.6f + pl.half.y + 0.01f, -48};
+             : pl.level >= 0 ? SpawnOn(plats[levels[pl.level].startPlat]) : Vector3{6, 0.6f + pl.half.y + 0.01f, LOBBY_CZ + 9};
     owCombo = 0;
     skiYaw = 0; gatesPassed = 0;
     for (auto& g : gates) g.state = 0;
@@ -691,11 +787,18 @@ static void FullReset() {
     skyRingsHit = 0; skyRingHit.assign(skyRings.size(), false);
     throwIdx = 0; throwFlying = false; throwCharging = false; throwWait = 0; throwAimYaw = 0;
     if (targetPlat >= 0) { plats[targetPlat].base.z = MINI_Z + 18; plats[targetPlat].pos = plats[targetPlat].base; }
+    meteors.clear(); meteorTimer = 1.5f;
+    coins.clear();
+    for (int k = 0; k < 8 && !coinSpots.empty(); k++) coins.push_back(coinSpots[GetRandomValue(0, (int)coinSpots.size() - 1)]);
+    if (!colorTiles.empty()) { colorRound = 0; ColorFloorRound(); }
+    throwBaseYaw = 0;
     if (sweepSpin[0] >= 0) {
         spinners[sweepSpin[0]].omega = 1.3f; spinners[sweepSpin[0]].angle = 0;
         spinners[sweepSpin[1]].c.y = 400; spinners[sweepSpin[1]].angle = PI / 2;
     }
     if (pl.level == SWEEPER) pl.spawn.z -= 7;   // start at the edge, clear of the bar and the pillar
+    if (pl.level == COIN_RUSH) pl.spawn.z -= 10.5f;   // at the edge, clear of the tower in the middle
+    if (pl.level == BOUNCE_CLIMB || pl.level == METEOR || pl.level == COIN_RUSH) miniStartY = pl.spawn.y;
     if (pl.level == CREATIVE) {   // on top of the middle of the island
         int x = vox::NX / 2, z = vox::NZ / 2 - 6, y = vox::NY - 1;
         while (y > 0 && !vox::Solid(x, y, z)) y--;
@@ -1175,6 +1278,33 @@ static void StepThrow() {
     pl.facing = throwAimYaw;
 }
 
+// Basketball: the ball scores when it drops through the rim; the backboard bounces it back.
+static void StepHoop() {
+    float court = plats[courtPlat].pos.y + 0.5f;
+    if (throwFlying) {
+        Vector3 prev = throwBall;
+        throwVel.y -= GOLF_G * DT;
+        throwBall = Vector3Add(throwBall, Vector3Scale(throwVel, DT));
+        if (fabsf(throwBall.x - hoopRim.x) < 0.9f && throwBall.y > hoopRim.y + 0.03f && throwBall.y < hoopRim.y + 1.1f &&
+            throwBall.z > hoopRim.z + 0.62f && throwVel.z > 0) { throwVel.z = -throwVel.z * 0.6f; throwBall.z = hoopRim.z + 0.62f; }   // backboard
+        if (prev.y > hoopRim.y && throwBall.y <= hoopRim.y && Vector2Distance({throwBall.x, throwBall.z}, {hoopRim.x, hoopRim.z}) < 0.42f) {
+            float d = Vector2Distance({pl.pos.x, pl.pos.z}, {hoopRim.x, hoopRim.z});
+            int pts = d > 7 ? 3 : 2;
+            miniScore += pts;
+            OwPopup(TextFormat("Swish!  +%d", pts));
+            sfx::Play(sfx::CHECKPOINT, 0.7f, 1.2f);
+            Burst(hoopRim, 24, {255, 160, 70, 255}, 3, 2, 0.05f, 0.6f, 8, true);
+            throwFlying = false; throwWait = 1.2f;
+        } else if (throwBall.y < court + BALL_R && throwVel.y < 0) { OwPopup("Miss"); throwFlying = false; throwWait = 1.0f; }
+    } else if (throwWait > 0) {
+        throwWait -= DT;
+        if (throwWait <= 0) { throwIdx++; if (throwIdx >= 10) FinishMini(); else HoopShot(); }
+    } else if (throwIdx == 0 && Vector3Distance(pl.pos, plats[courtPlat].pos) < 0.5f + pl.half.y + 1) HoopShot();   // first shot
+    pl.vel = {0, 0, 0}; pl.grounded = true;
+    pl.pos.y = court + pl.half.y;
+    pl.facing = throwAimYaw;
+}
+
 // The rules of each minigame, run after the player moves.
 static void StepMinigame() {
     if (!IsMini(pl.level) || pl.finished || pl.dead > 0) return;
@@ -1186,6 +1316,50 @@ static void StepMinigame() {
     } else if (pl.level == SWEEPER) {   // the bar speeds up; a second one joins after 20 seconds
         spinners[sweepSpin[0]].omega = 1.3f + t * 0.035f;
         if (t > 20) { spinners[sweepSpin[1]].c.y = 4.4f; spinners[sweepSpin[1]].omega = -(1.0f + (t - 20) * 0.03f); }
+    } else if (pl.level == BOUNCE_CLIMB) {
+        miniScore = fmaxf(miniScore, pl.pos.y - miniStartY);
+    } else if (pl.level == METEOR) {   // meteors fall faster and more often; the blast throws you, a direct hit ends it
+        float top = plats[levels[METEOR].startPlat].pos.y + 0.5f;
+        if ((meteorTimer -= DT) <= 0) {
+            meteorTimer = fmaxf(0.35f, 1.6f - t * 0.03f);
+            Vector3 at = GetRandomValue(0, 1) ? Vector3{pl.pos.x + Rand(-3, 3), 0, pl.pos.z + Rand(-3, 3)} : Vector3{METEOR_X + Rand(-10, 10), 0, MINI_Z2 + Rand(-10, 10)};
+            at.x = Clamp(at.x, METEOR_X - 10.5f, METEOR_X + 10.5f); at.z = Clamp(at.z, MINI_Z2 - 10.5f, MINI_Z2 + 10.5f);
+            meteors.push_back({{at.x, top, at.z}, top + 70, 28});
+        }
+        for (size_t i = 0; i < meteors.size();) {
+            Meteor& m = meteors[i];
+            m.speed += 15 * DT;
+            m.y -= m.speed * DT;
+            if (m.y > top + 0.5f) { i++; continue; }
+            Burst(m.target, 40, {255, 140, 40, 255}, 7, 8, 0.1f, 0.8f, 16, true);
+            sfx::Play(sfx::SPLASH, 0.6f, Rand(1.1f, 1.4f));
+            Vector3 d = {pl.pos.x - m.target.x, 0, pl.pos.z - m.target.z};
+            float dist = Vector3Length(d);
+            if (dist < 2.0f && pl.pos.y - pl.half.y < top + 3) Die();
+            else if (dist < 5.0f && pl.pos.y - pl.half.y < top + 3) Fling(Vector3Scale(d, 1.0f / fmaxf(dist, 0.01f)), {0, 0, 0}, 0);
+            meteors.erase(meteors.begin() + i);
+        }
+    } else if (pl.level == COIN_RUSH) {   // grab coins for a minute
+        for (auto& c : coins)
+            if (Vector3Distance(c, pl.pos) < 1.4f) {
+                miniScore += 1;
+                Burst(c, 14, {255, 215, 70, 255}, 3, 4, 0.05f, 0.5f, 8, true);
+                sfx::Play(sfx::CHECKPOINT, 0.4f, 1.8f);
+                c = coinSpots[GetRandomValue(0, (int)coinSpots.size() - 1)];
+            }
+        if (t >= 60) FinishMini();
+    } else if (pl.level == COLOR_FLOOR) {   // stand on the called colour when the others drop
+        if ((colorTimer -= DT) <= 0) {
+            if (colorPhase == 0) {
+                for (size_t k = 0; k < colorTiles.size(); k++) if (tileColor[k] != colorTarget) plats[colorTiles[k]].pos.y = -200;
+                colorPhase = 1; colorTimer = 2.2f;
+                sfx::Play(sfx::LAND, 0.6f, 0.7f);
+            } else {
+                colorRound++; miniScore = colorRound;
+                OwPopup(TextFormat("Round %d", colorRound + 1));
+                ColorFloorRound();
+            }
+        }
     } else if (pl.level == SKY_DIVE) {
         pl.vel.y = fmaxf(pl.vel.y, owDive ? -70.0f : -40.0f);   // air resistance caps the fall
         static float lastY = 0;
@@ -1242,6 +1416,7 @@ static void StepCreative(Vector3 wish, bool jumpHeld) {
 static void StepPlayer(Vector3 wish, bool jumpHeld) {
     if (pl.level == CREATIVE) { StepCreative(wish, jumpHeld); return; }
     if (pl.level == TARGET_THROW) { StepThrow(); return; }
+    if (pl.level == BASKETBALL) { StepHoop(); return; }
     if (pl.level == OPEN_WORLD) { StepOpenWorld(wish, jumpHeld); return; }
     if (pl.level == SKI) { StepSki(jumpHeld); return; }
     if (pl.level == GOLF) { StepGolf(); return; }
@@ -1827,7 +2002,7 @@ void main() {
         float panel = hash3(vec3(id, 3.0));
         albedo = base * (0.75 + 0.35 * panel) * (0.85 + 0.25 * brushed);
         metal = 0.7; rough = 0.3 + 0.2 * brushed;
-        float r = length(p - vec2(0.0, -53.0));
+        float r = length(p - vec2(0.0, -55.0));   // the lobby's centre
         float ring = exp(-pow((fract(r / 10.0 - time * 0.25) - 0.5) * 10.0, 2.0));
         float top = step(0.5, gn.y);
         vec3 glow = vec3(0.15, 0.7, 1.0);
@@ -2848,7 +3023,7 @@ static void DrawCharacter(const Pose& p, const Look& lk, int animId, int mode) {
     if (mode == SKI) {   // skiing stance: knees and hips bent, leaning forward, arms out front
         for (int k = 0; k < 2; k++) { r.knee[k] += 0.55f; r.leg[k] += 0.3f; r.arm[k] = 0.45f; r.elbow[k] = 0.7f; r.foot[k] = 0; }
         r.lean += 0.22f; r.splay = 0.25f; r.twist = 0; r.headYaw = 0;
-    } else if (mode == TARGET_THROW && animId == -1) {   // winding up over the shoulder, then the throw
+    } else if (IsThrowGame(mode) && animId == -1) {   // winding up over the shoulder, then the throw
         if (throwCharging) { r.arm[0] = 2.7f; r.elbow[0] = 1.3f; r.twist = -0.4f; }
         else if (throwSwing > 0) { float t = 1 - throwSwing; r.arm[0] = 2.7f - 2.4f * t; r.elbow[0] = 1.3f * (1 - t); r.twist = -0.4f + 0.9f * t; }
     } else if (mode == GOLF) {   // addressing the ball, and the swing: back, through, follow-through
@@ -2962,7 +3137,7 @@ static void DrawVolcanoSmoke() {
 }
 
 static Pose MyPose() {
-    float amt = pl.level == SKI || pl.level == GOLF || pl.level == TARGET_THROW ? 0.0f : fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK);
+    float amt = pl.level == SKI || pl.level == GOLF || IsThrowGame(pl.level) ? 0.0f : fminf(1.0f, Vector2Length({pl.vel.x - pl.groundVel.x, pl.vel.z - pl.groundVel.z}) / WALK);
     return {pl.pos, pl.facing, pl.walk, amt,
             pl.vel.y, pl.grounded, pl.tumble > 0, pl.tumbleAxis, pl.tumbleAngle};
 }
@@ -3095,6 +3270,43 @@ static void DrawScene(bool withCharacter) {
             }
         }
     }
+    // ---- the second row of minigames ----
+    if (pl.level == METEOR && !depthPass) {
+        float top = plats[levels[METEOR].startPlat].pos.y + 0.5f;
+        for (auto& m : meteors) {   // a warning circle that grows as the meteor comes down, and the meteor itself
+            float k = Clamp(1 - (m.y - top) / 70, 0, 1), pulse = 0.6f + 0.4f * sinf(worldTime * 18);
+            Ellipsoid({m.target.x, top + 0.02f, m.target.z}, {2.0f * k + 0.3f, 0.01f, 2.0f * k + 0.3f}, {(unsigned char)(255 * pulse), 40, 30, 255}, P_GLOW);
+            Ellipsoid({m.target.x, m.y, m.target.z}, {0.9f, 0.9f, 0.9f}, {255, 60, 20, 255}, P_MAGMA);
+            Ellipsoid({m.target.x, m.y + 2.2f, m.target.z}, {0.5f, 2.2f, 0.5f}, {255, 140, 40, 255}, P_GLOW);
+        }
+    }
+    if (pl.level == COIN_RUSH)
+        for (auto& c : coins) {
+            Matrix spin = MatrixRotateY(worldTime * 3 + c.x);
+            Ellipsoid(Vector3Add(c, {0, sinf(worldTime * 2 + c.z) * 0.15f, 0}), {0.45f, 0.45f, 0.08f}, {255, 205, 60, 255}, P_GOLD, spin);
+        }
+    if (Vector2Distance({pl.pos.x, pl.pos.z}, {HOOP_X, MINI_Z2}) < 300) {   // the hoop's rim and net
+        for (int k = 0; k < 20; k++) {
+            float a = k * 2 * PI / 20;
+            Ellipsoid({hoopRim.x + cosf(a) * 0.45f, hoopRim.y, hoopRim.z + sinf(a) * 0.45f}, {0.05f, 0.05f, 0.05f}, {240, 90, 30, 255}, P_METAL);
+            if (!depthPass) Capsule({hoopRim.x + cosf(a) * 0.45f, hoopRim.y, hoopRim.z + sinf(a) * 0.45f},
+                                    {hoopRim.x + cosf(a) * 0.28f, hoopRim.y - 0.45f, hoopRim.z + sinf(a) * 0.28f}, 0.01f, 0.01f, {245, 245, 245, 255}, P_FABRIC);
+        }
+        if (!depthPass) Box({hoopRim.x, hoopRim.y + 0.3f, hoopRim.z + 0.7f}, {0.6f, 0.45f, 0.02f}, {220, 60, 40, 255}, 0, P_PLASTIC);   // square on the board
+    }
+    if (pl.level == BASKETBALL) {
+        if (throwFlying) Ellipsoid(throwBall, {0.15f, 0.15f, 0.15f}, {230, 110, 40, 255}, P_RUBBER);
+        if (!depthPass && !throwFlying && throwWait <= 0 && !pl.finished) {   // where the shot will go
+            float power = throwCharging ? throwCharge : 0.5f, loft = 52 * DEG2RAD, sp = 6 + power * 9;
+            Vector3 v = {sinf(throwAimYaw) * cosf(loft) * sp, sinf(loft) * sp, cosf(throwAimYaw) * cosf(loft) * sp};
+            Vector3 b = Vector3Add(pl.pos, {0, 0.7f, 0});
+            for (int k = 0; k < 50; k++) {
+                for (int sub = 0; sub < 4; sub++) { v.y -= GOLF_G / 120.0f; b = Vector3Add(b, Vector3Scale(v, 1 / 120.0f)); }
+                if (b.y < hoopRim.y - 3) break;
+                if (k % 2 == 0) Ellipsoid(b, {0.05f, 0.05f, 0.05f}, {255, 255, 255, 255}, P_GLOW);
+            }
+        }
+    }
     if (!depthPass && volcano.meshCount) {
         Matrix m = MatrixMultiply(MatrixScale(VOLCANO_SCALE.x, VOLCANO_SCALE.y, VOLCANO_SCALE.z), MatrixTranslate(VOLCANO_POS.x, VOLCANO_POS.y, VOLCANO_POS.z));
         DrawPart(volcano, m, {1, 1, 1}, {96, 82, 74, 255}, P_VOLCANO, 0);
@@ -3158,37 +3370,38 @@ static void DrawScene(bool withCharacter) {
             Box({c.x, c.y + 2.72f, c.z}, {3.2f, 0.07f, 0.82f}, l.color, 0, P_GLOW);
             Box({c.x, 0.03f, c.z}, {3.6f, 0.04f, 1.4f}, l.color, 0, P_GLOW);   // threshold
         }
-    if (Vector2Distance({pl.pos.x, pl.pos.z}, {0, -53}) < 400) {   // the hi-tech lobby
+    if (Vector2Distance({pl.pos.x, pl.pos.z}, {0, LOBBY_CZ}) < 400) {   // the hi-tech lobby
         Color cyan = {70, 210, 255, 255};
-        float t = worldTime;
+        float t = worldTime, HX = LOBBY_HX, HZ = LOBBY_HZ, CZ = LOBBY_CZ, R = LOBBY_ROOF;
         // glowing edges of the floor and a hull with hover thrusters underneath
-        for (float z : {-66.0f, -40.0f}) Box({0, 0.02f, z + (z < -53 ? 0.06f : -0.06f)}, {42, 0.05f, 0.12f}, cyan, 0, P_GLOW);
-        for (float x : {-21.0f, 21.0f}) Box({x + (x < 0 ? 0.06f : -0.06f), 0.02f, -53}, {0.12f, 0.05f, 26}, cyan, 0, P_GLOW);
-        Box({0, -2.0f, -53}, {38, 1.6f, 22}, {44, 48, 56, 255}, 0, P_METAL);
-        Box({0, -3.2f, -53}, {30, 1.0f, 16}, {38, 42, 50, 255}, 0, P_METAL);
+        for (float z : {CZ - HZ + 0.06f, CZ + HZ - 0.06f}) Box({0, 0.02f, z}, {HX * 2, 0.05f, 0.12f}, cyan, 0, P_GLOW);
+        for (float x : {-HX + 0.06f, HX - 0.06f}) Box({x, 0.02f, CZ}, {0.12f, 0.05f, HZ * 2}, cyan, 0, P_GLOW);
+        Box({0, -2.0f, CZ}, {HX * 2 - 4, 1.6f, HZ * 2 - 4}, {44, 48, 56, 255}, 0, P_METAL);
+        Box({0, -3.2f, CZ}, {HX * 2 - 12, 1.0f, HZ * 2 - 10}, {38, 42, 50, 255}, 0, P_METAL);
         if (!depthPass)
-            for (float x : {-12.0f, 0.0f, 12.0f})
-                for (float z : {-60.0f, -46.0f}) {
+            for (float x = -HX + 9; x <= HX - 9; x += 12)
+                for (float z : {CZ - HZ * 0.45f, CZ + HZ * 0.45f}) {
                     float f = 0.85f + 0.15f * sinf(t * 9 + x + z);
                     Ellipsoid({x, -3.9f, z}, {1.6f, 0.35f, 1.6f}, {(unsigned char)(90 * f), (unsigned char)(200 * f), 255, 255}, P_GLOW);
                 }
-        // corner pylons: lit tips and a light running up each
-        for (float x : {-19.0f, 19.0f})
-            for (float z : {-64.5f, -41.5f}) {
+        // columns: a light running up each
+        for (float x : {-HX + 2, HX - 2})
+            for (float z : {CZ - HZ + 1.5f, CZ, CZ + HZ - 1.5f}) {
                 float run = fmodf(t * 0.6f + x * 0.1f + z * 0.05f, 1.0f);
                 if (!depthPass) Box({x + (x < 0 ? 0.47f : -0.47f), 0.5f + run * 7.5f, z}, {0.04f, 1.2f, 0.3f}, cyan, 0, P_GLOW);
             }
         if (!depthPass) {   // light panels under the roof, and a ring of light over the hologram
-            for (float z : {-62.0f, -53.0f, -44.0f})
-                for (float x : {-14.0f, 0.0f, 14.0f}) if (!(x == 0 && z == -53.0f)) Box({x, 9.0f - 0.04f, z}, {8.0f, 0.06f, 1.2f}, {200, 235, 255, 255}, 0, P_GLOW);
+            for (float z = CZ - HZ + 5; z <= CZ + HZ - 5; z += 7.5f)
+                for (float x = -HX + 7; x <= HX - 7; x += 13)
+                    if (fabsf(x) > 6 || fabsf(z - CZ) > 5) Box({x, R - 0.04f, z}, {8.0f, 0.06f, 1.2f}, {200, 235, 255, 255}, 0, P_GLOW);
             for (int k = 0; k < 48; k++) {
                 float a = k * 2 * PI / 48;
-                Box({cosf(a) * 3.2f, 9.0f - 0.05f, -53 + sinf(a) * 3.2f}, {0.45f, 0.06f, 0.45f}, cyan, -a, P_GLOW);
+                Box({cosf(a) * 3.2f, R - 0.05f, CZ + sinf(a) * 3.2f}, {0.45f, 0.06f, 0.45f}, cyan, -a, P_GLOW);
             }
         }
         // the hologram: a lit pad, a beam, rings turning around it and a crystal spinning above
         if (!depthPass) {
-            Vector3 hc = {0, 0, -53};
+            Vector3 hc = {0, 0, CZ};
             Ellipsoid({hc.x, 0.03f, hc.z}, {2.2f, 0.03f, 2.2f}, {40, 120, 170, 255}, P_GLOW);
             Ellipsoid({hc.x, 0.05f, hc.z}, {1.2f, 0.03f, 1.2f}, cyan, P_GLOW);
             Capsule({hc.x, 0.1f, hc.z}, {hc.x, 5.5f, hc.z}, 0.06f, 0.02f, {120, 230, 255, 255}, P_GLOW);
@@ -3280,7 +3493,8 @@ static net::PlayerState MyState() {
     s.facing = pl.facing; s.walk = pl.walk; s.vy = pl.vel.y;
     s.amt = MyPose().amt;
     s.tumbleAngle = pl.tumbleAngle; s.tax = pl.tumbleAxis.x; s.taz = pl.tumbleAxis.z;
-    s.flags = (pl.grounded ? 1 : 0) | (pl.tumble > 0 ? 2 : 0) | (pl.dead > 0 ? 4 : 0) | (pl.finished ? 8 : 0) | (((pl.level + 1) & 15) << 4);
+    s.flags = (pl.grounded ? 1 : 0) | (pl.tumble > 0 ? 2 : 0) | (pl.dead > 0 ? 4 : 0) | (pl.finished ? 8 : 0) ;
+    s.level = (uint8_t)(pl.level + 1);
     s.checkpoint = (uint8_t)pl.checkpoint;
     s.deaths = (uint16_t)pl.deaths;
     s.time = pl.time;
@@ -3590,6 +3804,7 @@ static void BuildScenery() {
             z = Rand(-60, 300);
             bool clear = true;
             for (float cx : {-80.0f, 0.0f, 80.0f}) if (fabsf(x - cx) < 22 && z > -80 && z < 235) clear = false;
+            if (fabsf(x) < LOBBY_HX + 15 && z < LOBBY_CZ + LOBBY_HZ + 15) clear = false;   // and of the lobby hall
             if (clear) break;
         }
         float h = near ? Rand(16, 32) : Rand(40, 120), w = near ? Rand(4, 8) : Rand(14, 34);
@@ -3920,16 +4135,17 @@ int main(int argc, char** argv) {
             if ((saveTimer += frame) > 20) { vox::Save(); saveTimer = 0; }
             jumpHeld = jumpHeld && !voxFly;
         }
-        if (pl.level == TARGET_THROW && !menuOpen) {   // A and D aim, hold Space for power, let go to throw
+        if (IsThrowGame(pl.level) && !menuOpen) {   // A and D aim, hold Space for power, let go to throw
             throwAimYaw += ((float)IsKeyDown(KEY_A) - (float)IsKeyDown(KEY_D)) * 1.0f * frame;
-            throwAimYaw = Clamp(throwAimYaw, -0.6f, 0.6f);
+            throwAimYaw = Clamp(throwAimYaw, throwBaseYaw - 0.6f, throwBaseYaw + 0.6f);
             if (!shiftLock && !IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) camYaw += atan2f(sinf(throwAimYaw - camYaw), cosf(throwAimYaw - camYaw)) * fminf(1.0f, 6 * frame);
             bool ready = !throwFlying && throwWait <= 0 && !pl.finished;
             if (ready && IsKeyPressed(KEY_SPACE)) { throwCharging = true; throwCharge = 0; }
             if (throwCharging) throwCharge = fminf(1.0f, throwCharge + frame * 0.8f);
             if (throwCharging && IsKeyReleased(KEY_SPACE) && ready) {
                 throwCharging = false;
-                float loft = 35 * DEG2RAD, speed = 9 + throwCharge * 20;
+                bool hoop = pl.level == BASKETBALL;
+                float loft = (hoop ? 52 : 35) * DEG2RAD, speed = hoop ? 6 + throwCharge * 9 : 9 + throwCharge * 20;
                 throwBall = Vector3Add(pl.pos, {0, 0.7f, 0});
                 throwVel = {sinf(throwAimYaw) * cosf(loft) * speed, sinf(loft) * speed, cosf(throwAimYaw) * cosf(loft) * speed};
                 throwFlying = true;
@@ -3970,7 +4186,7 @@ int main(int argc, char** argv) {
         if (alive && IsKeyPressed(KEY_SPACE)) pl.jumpBuf = 0.12f;
         if (alive && IsKeyPressed(KEY_R)) {   // R: back to the checkpoint; restarts a ski run; nothing to reset in golf or throwing
             if (pl.level == SKI) FullReset();
-            else if (pl.level != GOLF && pl.level != TARGET_THROW && pl.level != CREATIVE) Die();
+            else if (pl.level != GOLF && !IsThrowGame(pl.level) && pl.level != CREATIVE) Die();
         }
         if (!menuOpen && pl.finished && IsKeyPressed(KEY_ENTER)) FullReset();
         if (!menuOpen && pl.level >= 0 && IsKeyPressed(KEY_L)) GoToLobby();
@@ -4083,7 +4299,7 @@ int main(int argc, char** argv) {
         toastTimer -= frame;
         if (pl.tumble > 0) { pl.tumble -= frame; pl.tumbleAngle += 13 * frame; } else pl.tumbleAngle = 0;
 
-        if (pl.level == SKI || pl.level == GOLF || pl.level == TARGET_THROW) {}   // these modes set the facing themselves
+        if (pl.level == SKI || pl.level == GOLF || IsThrowGame(pl.level)) {}   // these modes set the facing themselves
         else if (shiftLock) pl.facing = camYaw;
         else if (Vector3Length(wish) > 0) {
             float target = atan2f(wish.x, wish.z);
@@ -4115,7 +4331,7 @@ int main(int argc, char** argv) {
                 v.dead = (s.flags & 4) != 0;
                 v.finished = (s.flags & 8) != 0;
                 v.checkpoint = s.checkpoint;
-                v.level = ((s.flags >> 4) & 15) - 1;
+                v.level = (int)s.level - 1;
                 v.deaths = s.deaths;
                 v.time = s.time;
                 v.name = client->remotes[id].name;
@@ -4432,10 +4648,15 @@ int main(int argc, char** argv) {
                                sw / 2.0f, 104, 20, Fade(WHITE, 0.8f), true);
         } else if (IsMini(pl.level)) {   // minigame: its score and best
             const char* name = levels[pl.level].name;
-            float best = miniBest[pl.level - LAVA_RISE];
+            float best = miniBest[MiniIndex(pl.level)];
             const char* score = pl.level == LAVA_RISE ? TextFormat("Height  %d m", (int)miniScore)
                               : pl.level == FALLING_FLOOR || pl.level == SWEEPER ? TextFormat("Survived  %.1f s", pl.time)
                               : pl.level == SKY_DIVE ? TextFormat("Rings  %d / %d", skyRingsHit, (int)skyRings.size())
+                              : pl.level == BOUNCE_CLIMB ? TextFormat("Height  %d m", (int)miniScore)
+                              : pl.level == METEOR ? TextFormat("Survived  %.1f s", pl.time)
+                              : pl.level == COIN_RUSH ? TextFormat("Coins  %d     %d s left", (int)miniScore, std::max(0, 60 - (int)pl.time))
+                              : pl.level == COLOR_FLOOR ? TextFormat("Rounds  %d", colorRound)
+                              : pl.level == BASKETBALL ? TextFormat("Points  %d     shot %d / 10", (int)miniScore, std::min(throwIdx + 1, 10))
                               : TextFormat("Score  %d     throw %d / 10", (int)miniScore, std::min(throwIdx + 1, 10));
             DrawRectangleRounded({bx - 46, 14, bw + 92, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
             Text(name, sw / 2.0f, 16, 30, levels[pl.level].color, true);
@@ -4446,8 +4667,20 @@ int main(int argc, char** argv) {
                              : pl.level == FALLING_FLOOR ? "Tiles fall once you step on them. Stay up!"
                              : pl.level == SWEEPER ? "Jump the bars. They keep speeding up"
                              : pl.level == SKY_DIVE ? "Jump off, steer through the rings, land on the target.  Ctrl/E dive"
+                             : pl.level == BOUNCE_CLIMB ? "Bounce from pad to pad. How high can you go?"
+                             : pl.level == METEOR ? "Watch for the red circles. Don't get hit!"
+                             : pl.level == COIN_RUSH ? "Grab as many coins as you can in a minute"
+                             : pl.level == COLOR_FLOOR ? "Stand on the called colour before the others drop"
+                             : pl.level == BASKETBALL ? "A/D  aim    hold Space  power, let go  shoot.  Far shots score 3"
                              : "A/D  aim    hold Space  power, let go  throw";
             if (showHelp) Text(help, sw / 2.0f, shh - 30.0f, 20, Fade(WHITE, 0.75f), true);
+            if (pl.level == COLOR_FLOOR && !pl.finished) {   // the colour to find, and the time left
+                Color c = PALETTE[colorTarget];
+                float bwid = 260, bxp = sw / 2.0f - bwid / 2;
+                DrawRectangleRounded({bxp, 96, bwid, 64}, 0.3f, 8, colorPhase == 0 ? c : Fade(c, 0.4f));
+                Text(colorPhase == 0 ? PALETTE_NAMES[colorTarget] : "Hold on!", sw / 2.0f, 106, 40, WHITE, true);
+                if (colorPhase == 0) DrawRectangleRounded({bxp, 166, bwid * Clamp(colorTimer / fmaxf(1.4f, 4.0f - colorRound * 0.25f), 0, 1), 10}, 1.0f, 6, WHITE);
+            }
             if (throwCharging) {
                 float pw = 360, px = sw / 2.0f - pw / 2, py = shh - 90.0f;
                 DrawRectangleRounded({px - 6, py - 6, pw + 12, 32}, 0.4f, 8, Fade(BLACK, 0.5f));
@@ -4468,7 +4701,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < NUM_LEVELS; i++) {
                 Vector3 at = Vector3Add(levels[i].portal, {0, 6.7f, 0});
                 if (Vector3DotProduct(Vector3Subtract(at, cam.position), camF2) <= 0) continue;
-                bool frontRow = levels[i].portal.z > -50;   // only the row you are facing, and not from far off
+                bool frontRow = levels[i].portal.z > LOBBY_CZ;   // only the row you are facing, and not from far off
                 if ((frontRow ? camF2.z < 0.2f : camF2.z > -0.2f) || Vector3Distance(at, cam.position) > 30) continue;
                 Vector2 sp3 = GetWorldToScreenEx(at, cam, sw, shh);
                 float ls = Clamp(12.0f / Vector3Distance(at, cam.position), 0.55f, 1.0f);   // smaller further away, so they don't overlap
@@ -4478,7 +4711,7 @@ int main(int argc, char** argv) {
                 if (i == GOLF) Text("3 holes", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
                 if (i == SKI && ghostTimes[i] <= 0) Text("Downhill", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
                 if (i == CREATIVE) Text("Build anything", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
-                if (IsMini(i)) Text(miniBest[i - LAVA_RISE] > 0 ? TextFormat("Best %d", (int)miniBest[i - LAVA_RISE]) : "Minigame", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
+                if (IsMini(i)) Text(miniBest[MiniIndex(i)] > 0 ? TextFormat("Best %d", (int)miniBest[MiniIndex(i)]) : "Minigame", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
                 if (HasGhost(i) && ghostTimes[i] > 0) Text(TextFormat("Best %d:%05.2f", (int)ghostTimes[i] / 60, fmodf(ghostTimes[i], 60)), sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
             }
         }
@@ -4538,12 +4771,15 @@ int main(int argc, char** argv) {
             float w = 520, h = 270, x = sw / 2.0f - w / 2, y = shh / 2.0f - h / 2;
             DrawRectangleRounded({x, y, w, h}, 0.15f, 10, Fade(BLACK, 0.7f));
             if (IsMini(pl.level)) {
-                int sc = (int)(pl.level == FALLING_FLOOR || pl.level == SWEEPER ? pl.time : miniScore);
-                const char* what = pl.level == LAVA_RISE ? "m high" : pl.level == FALLING_FLOOR || pl.level == SWEEPER ? "seconds" : "points";
-                Text(pl.level == LAVA_RISE && miniScore > 100 ? "You reached the top!" : "Game over", sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
+                bool timed = pl.level == FALLING_FLOOR || pl.level == SWEEPER || pl.level == METEOR;
+                int sc = (int)(timed ? pl.time : miniScore);
+                const char* what = pl.level == LAVA_RISE || pl.level == BOUNCE_CLIMB ? "m high" : timed ? "seconds"
+                                 : pl.level == COIN_RUSH ? "coins" : pl.level == COLOR_FLOOR ? "rounds" : "points";
+                bool top = (pl.level == LAVA_RISE && miniScore > 100) || (pl.level == BOUNCE_CLIMB && miniScore > 150);
+                Text(top ? "You reached the top!" : pl.level == COIN_RUSH && pl.time >= 59.9f ? "Time's up!" : "Game over", sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
                 Text(TextFormat("%d %s", sc, what), sw / 2.0f, y + 110, 30, WHITE, true);
                 if (miniNewBest) Text("New best!", sw / 2.0f, y + 155, 28, {120, 220, 255, 255}, true);
-                else Text(TextFormat("Best %d", (int)miniBest[pl.level - LAVA_RISE]), sw / 2.0f, y + 155, 26, {150, 215, 255, 255}, true);
+                else Text(TextFormat("Best %d", (int)miniBest[MiniIndex(pl.level)]), sw / 2.0f, y + 155, 26, {150, 215, 255, 255}, true);
             } else if (pl.level == GOLF) {
                 int total = golfStrokes[0] + golfStrokes[1] + golfStrokes[2], par = golfHoles[0].par + golfHoles[1].par + golfHoles[2].par;
                 Text("Course complete!", sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);

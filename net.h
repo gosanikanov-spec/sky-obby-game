@@ -29,7 +29,7 @@ namespace net {
 
 static const int DEFAULT_PORT = 7777;
 static const int MAX_PLAYERS = 12;
-static const uint32_t VERSION = 4;
+static const uint32_t VERSION = 5;
 
 enum : uint8_t { HELLO = 1, WELCOME, STATE, SNAPSHOT, TRIGGER, BYE, FULL, INFO, INFO_REPLY, ADMIN, KICKED, FORCE, ANNOUNCE, LOCKED,
                  BLOCK, BLOCK_ACK, VOX_HAVE, VOX_EDITS };
@@ -46,6 +46,7 @@ struct PlayerState {
     uint8_t checkpoint;
     uint16_t deaths;
     float time;
+    uint8_t level;        // which mode the player is in, plus one (0 the lobby)
 };
 struct HelloMsg { uint8_t type; uint32_t version; char name[16]; };
 struct WelcomeMsg { uint8_t type; uint8_t id; uint8_t isAdmin; double serverTime; char serverName[32]; char discordApp[24]; };

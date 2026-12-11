@@ -8,7 +8,7 @@ push crates, ride conveyor belts and race your friends to the golden finish.
 
 ## Features
 
-- A hi-tech lobby hall where you start (glowing floor, hologram, lit portals, a roof with
+- A big hi-tech lobby hall where you start (glowing floor, hologram, lit portals, a roof with
   light panels and a band of windows looking out over the lava), with a portal to
   each of three levels:
   - **Easy**: wide platforms, small gaps and slow obstacles (5 stages)
@@ -27,12 +27,19 @@ push crates, ride conveyor belts and race your friends to the golden finish.
     The ball flies, bounces and rolls, slower in the rough; the lava costs a stroke
   - **Ski**: a downhill run through slalom gates and over jumps. A/D carve, S snowplows,
     W skates, Space jumps; a missed gate adds 2 seconds. Best time and ghost are saved
-- Five minigames, on the lobby's back row, each with a saved best score:
+- Ten minigames, on the lobby's back row, each with a saved best score:
   - **Lava Rise**: climb a spiral tower while the lava rises faster and faster
   - **Falling Floor**: three floors of tiles that drop once you step on them; survive
   - **Sweeper**: jump the spinning bars, which speed up, with a second joining later
   - **Sky Dive**: jump from 300 m, steer through rings and land on the bullseye
   - **Target Throw**: ten throws at a target that moves further away each time
+  - **Bounce Climb**: bounce pad to pad up a spiral into the sky; how high can you get?
+  - **Meteor Shower**: meteors rain down on an open arena, faster and faster. Red circles
+    show where they land; a near miss throws you, a direct hit ends it
+  - **Coin Rush**: a minute to grab as many coins as you can over the floor and platforms
+  - **Color Floor**: a colour is called; when the bar runs out every other tile drops
+  - **Basketball**: ten shots from different spots, A/D aim, hold Space for power;
+    shots from far away score 3
 - **Creative**: a block-building mode on a floating island. Mouse to look, left click to
   break, right click to place, 1-0 or the wheel to pick from ten blocks (grass, dirt,
   stone, planks, log, bricks, sand, leaves, glass, lamp), F or a double tap of Space to
