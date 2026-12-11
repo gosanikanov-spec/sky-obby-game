@@ -5,11 +5,16 @@
 // second. The server's clock drives the moving obstacles, so every player sees the
 // same spinner, pendulum and platform positions.
 //
+// Creative builds: the server keeps an ordered log of every block change. A player's own
+// changes are sent until the server confirms them; everyone reports how much of the log
+// they have and is sent what they are missing, so late joiners get the whole build too.
+//
 // Admin: a player connecting from the same Mac as the server is the admin. Only the
 // admin's commands (kick, ban, bring, rename, announce, lock...) are carried out.
 
 #pragma once
 #include "platform.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -24,9 +29,10 @@ namespace net {
 
 static const int DEFAULT_PORT = 7777;
 static const int MAX_PLAYERS = 12;
-static const uint32_t VERSION = 3;
+static const uint32_t VERSION = 4;
 
-enum : uint8_t { HELLO = 1, WELCOME, STATE, SNAPSHOT, TRIGGER, BYE, FULL, INFO, INFO_REPLY, ADMIN, KICKED, FORCE, ANNOUNCE, LOCKED };
+enum : uint8_t { HELLO = 1, WELCOME, STATE, SNAPSHOT, TRIGGER, BYE, FULL, INFO, INFO_REPLY, ADMIN, KICKED, FORCE, ANNOUNCE, LOCKED,
+                 BLOCK, BLOCK_ACK, VOX_HAVE, VOX_EDITS };
 enum : uint8_t { CMD_KICK = 1, CMD_BAN, CMD_BRING, CMD_CHECKPOINT, CMD_RENAME, CMD_ANNOUNCE, CMD_LOCK, CMD_UNBAN_ALL, CMD_RESET_ALL };
 enum : uint8_t { FORCE_TELEPORT = 1, FORCE_CHECKPOINT, FORCE_RESET };
 static const uint8_t EVERYONE = 255;
@@ -52,6 +58,12 @@ struct AdminMsg { uint8_t type; uint8_t cmd; uint8_t target; float x, y, z; int3
 struct KickedMsg { uint8_t type; uint8_t banned; };
 struct ForceMsg { uint8_t type; uint8_t kind; float x, y, z; int32_t value; };
 struct AnnounceMsg { uint8_t type; char text[64]; };
+struct VoxEdit { uint8_t x, y, z, b; };
+struct BlockMsg { uint8_t type; uint16_t id; VoxEdit e; };          // a player's change, id counts that player's changes
+struct BlockAck { uint8_t type; uint16_t id; };
+struct VoxHave { uint8_t type; uint32_t have; };                    // how many log entries this player has applied
+struct VoxEditsHdr { uint8_t type; uint32_t first; uint16_t count; };   // followed by count VoxEdits from log entry first
+static const int VOX_BATCH = 300;
 #pragma pack(pop)
 
 inline double Now() {
@@ -121,6 +133,17 @@ inline void RunServer(int port, std::atomic<bool>* stop, bool verbose, std::atom
 
     struct Slot { bool used, admin, hasState; sockaddr_in addr; double lastSeen; char name[16]; PlayerState s; };
     Slot slots[MAX_PLAYERS] = {};
+    std::vector<VoxEdit> voxLog;               // every block change, in order
+    std::set<uint16_t> voxSeen[MAX_PLAYERS];   // change ids already logged, per player
+    auto sendEdits = [&](uint32_t first, const sockaddr_in& to) {   // a batch of the log, from entry first
+        if (first >= voxLog.size()) return;
+        uint8_t out[sizeof(VoxEditsHdr) + VOX_BATCH * sizeof(VoxEdit)];
+        uint16_t count = (uint16_t)std::min<size_t>(VOX_BATCH, voxLog.size() - first);
+        VoxEditsHdr h = {VOX_EDITS, first, count};
+        memcpy(out, &h, sizeof h);
+        memcpy(out + sizeof h, voxLog.data() + first, count * sizeof(VoxEdit));
+        sendto(fd, (const char*)out, (int)(sizeof h + count * sizeof(VoxEdit)), 0, (const sockaddr*)&to, sizeof to);
+    };
     char serverName[32];
     CopyText(serverName, sizeof serverName, opt.name.c_str());
     std::set<uint32_t> bans;
@@ -174,6 +197,7 @@ inline void RunServer(int port, std::atomic<bool>* stop, bool verbose, std::atom
                     slots[idx].used = true;
                     slots[idx].admin = isLocal(from);
                     slots[idx].addr = from;
+                    voxSeen[idx].clear();
                     CopyText(slots[idx].name, 16, h.name);
                     if (verbose) { printf("%s joined%s.\n", slots[idx].name, slots[idx].admin ? " (admin)" : ""); fflush(stdout); }
                 }
@@ -186,6 +210,22 @@ inline void RunServer(int port, std::atomic<bool>* stop, bool verbose, std::atom
                 memcpy(&slots[idx].s, buf + 1, sizeof(PlayerState));
                 slots[idx].hasState = true;
                 slots[idx].lastSeen = t;
+            } else if (buf[0] == BLOCK && idx >= 0 && n >= (ssize_t)sizeof(BlockMsg)) {
+                BlockMsg m;
+                memcpy(&m, buf, sizeof m);
+                slots[idx].lastSeen = t;
+                BlockAck a = {BLOCK_ACK, m.id};
+                sendTo(&a, sizeof a, from);
+                if (voxSeen[idx].insert(m.id).second) {   // new: log it and send it to everyone at once
+                    voxLog.push_back(m.e);
+                    for (int i = 0; i < MAX_PLAYERS; i++)
+                        if (slots[i].used) sendEdits((uint32_t)voxLog.size() - 1, slots[i].addr);
+                }
+            } else if (buf[0] == VOX_HAVE && idx >= 0 && n >= (ssize_t)sizeof(VoxHave)) {
+                VoxHave m;
+                memcpy(&m, buf, sizeof m);
+                slots[idx].lastSeen = t;
+                sendEdits(m.have, from);   // whatever they are missing
             } else if (buf[0] == TRIGGER && idx >= 0 && n >= (ssize_t)sizeof(TriggerMsg)) {
                 slots[idx].lastSeen = t;
                 for (int i = 0; i < MAX_PLAYERS; i++)
@@ -359,6 +399,13 @@ struct Client {
     std::vector<int> triggers;
     std::vector<ForceMsg> forces;
     std::vector<std::string> announcements;
+    // creative: changes to apply (in log order), and our own changes not yet confirmed
+    std::vector<VoxEdit> voxIncoming;
+    uint32_t voxHave = 0;
+    struct Pending { uint16_t id; VoxEdit e; double sent; };
+    std::vector<Pending> voxPending;
+    uint16_t voxNextId = 1;
+    double nextVoxHave = 0;
 
     bool Start(const char* host, int port, const char* playerName) {
         CopyText(name, sizeof name, playerName);
@@ -442,11 +489,33 @@ struct Client {
                 }
                 for (int i = 0; i < MAX_PLAYERS; i++)
                     if (remotes[i].active && !seen[i] && now - remotes[i].lastSeen > 1.0) remotes[i].active = false;
+            } else if (buf[0] == VOX_EDITS && n >= (ssize_t)sizeof(VoxEditsHdr)) {
+                VoxEditsHdr h;
+                memcpy(&h, buf, sizeof h);
+                if (n < (ssize_t)(sizeof h + h.count * sizeof(VoxEdit))) continue;
+                if (h.first <= voxHave && voxHave < h.first + h.count) {   // in order: take the part we lack
+                    for (uint32_t k = voxHave - h.first; k < h.count; k++) {
+                        VoxEdit e;
+                        memcpy(&e, buf + sizeof h + k * sizeof(VoxEdit), sizeof e);
+                        voxIncoming.push_back(e);
+                    }
+                    voxHave = h.first + h.count;
+                }
+            } else if (buf[0] == BLOCK_ACK && n >= (ssize_t)sizeof(BlockAck)) {
+                BlockAck a;
+                memcpy(&a, buf, sizeof a);
+                for (size_t k = 0; k < voxPending.size(); k++)
+                    if (voxPending[k].id == a.id) { voxPending.erase(voxPending.begin() + k); break; }
             } else if (buf[0] == TRIGGER && n >= (ssize_t)sizeof(TriggerMsg)) {
                 TriggerMsg t;
                 memcpy(&t, buf, sizeof t);
                 triggers.push_back(t.platform);
             }
+        }
+        if (connected) {   // resend unconfirmed changes; ask for anything missed
+            for (auto& p : voxPending)
+                if (now - p.sent > 0.3) { BlockMsg m = {BLOCK, p.id, p.e}; Send(&m, sizeof m); p.sent = now; }
+            if (now >= nextVoxHave) { VoxHave m = {VOX_HAVE, voxHave}; Send(&m, sizeof m); nextVoxHave = now + 0.5; }
         }
         if (connected && now - lastHeard > 5.0) {
             connected = false;
@@ -467,6 +536,15 @@ struct Client {
         StateMsg m = {STATE, s};
         Send(&m, sizeof m);
     }
+
+    void SendBlock(int x, int y, int z, int b) {
+        if (!connected) return;
+        Pending p = {voxNextId++, {(uint8_t)x, (uint8_t)y, (uint8_t)z, (uint8_t)b}, Now()};
+        BlockMsg m = {BLOCK, p.id, p.e};
+        Send(&m, sizeof m);
+        voxPending.push_back(p);
+    }
+    void ResetVox() { voxIncoming.clear(); voxPending.clear(); voxHave = 0; }
 
     void SendTrigger(int platform) {
         if (!connected) return;

@@ -8,7 +8,8 @@ push crates, ride conveyor belts and race your friends to the golden finish.
 
 ## Features
 
-- A lobby where you start, with a portal to each of three levels:
+- A hi-tech lobby where you start (glowing floor, hologram, lit portals), with a portal to
+  each of three levels:
   - **Easy**: wide platforms, small gaps and slow obstacles (5 stages)
   - **Medium**: stepping stones, moving platforms, kill bricks, a spinning sweeper, a
     wrecking-ball bridge, a bounce pad with falling tiles, a crate wall and a backwards
@@ -34,7 +35,9 @@ push crates, ride conveyor belts and race your friends to the golden finish.
 - **Creative**: a block-building mode on a floating island. Mouse to look, left click to
   break, right click to place, 1-0 or the wheel to pick from ten blocks (grass, dirt,
   stone, planks, log, bricks, sand, leaves, glass, lamp), F or a double tap of Space to
-  fly (Space up, Ctrl down), V for third person. Your build is saved
+  fly (Space up, Ctrl down), V for third person. Your build is saved. Online, everyone
+  on the server builds together on one shared island, and players who join later get
+  everything built so far
 - Skydiving: on long fast falls the player arches belly-down with arms spread, or dives
   head-first when diving
 - Snappy obby-style movement, flings, and a character that falls apart when you die

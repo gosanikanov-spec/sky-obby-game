@@ -71,7 +71,7 @@ static const float SHADOW_HALF = 36.0f;
 enum Kind { NORMAL, BOUNCE, FALLING, CONVEYOR, CHECKPOINT, GOAL, WALL, KILL };
 enum Pattern {
     P_CONCRETE = 0, P_LAVA = 1, P_NEON = 2, P_SKY = 3, P_CLOUD = 4, P_PLASTIC = 5, P_SKIN = 6, P_FABRIC = 7,
-    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22, P_VOLCANO = 23, P_SMOKE = 24, P_PORTAL = 25, P_TERRAIN = 26, P_LEAVES = 27, P_GOLF = 28, P_SNOW = 29, P_VOXEL = 30
+    P_HAIR = 8, P_EYE = 9, P_METAL = 10, P_WOOD = 11, P_RUBBER = 12, P_MOSSY = 13, P_GOLD = 14, P_ROCK = 15, P_GLOW = 16, P_CLIFF = 17, P_BODY = 18, P_GRASS = 19, P_MAGMA = 20, P_PAD = 21, P_GHOST = 22, P_VOLCANO = 23, P_SMOKE = 24, P_PORTAL = 25, P_TERRAIN = 26, P_LEAVES = 27, P_GOLF = 28, P_SNOW = 29, P_VOXEL = 30, P_TECH = 31
 };
 
 struct Platform {
@@ -366,13 +366,15 @@ static void BuildHard() {
 
 // The lobby: a grassy plaza with a portal to each level.
 static void BuildLobby() {
-    lobbyPlat = Add(0, 0, -53, 42, 1.2f, 26, NORMAL, C_MOSS, P_MOSSY);   // courses ahead, minigames behind
+    lobbyPlat = Add(0, 0, -53, 42, 1.2f, 26, NORMAL, {40, 44, 52, 255}, P_TECH);   // courses ahead, minigames behind
     for (auto& l : levels) {   // portal frames: two pillars and a lintel
         Vector3 c = l.portal;
-        Add(c.x - 1.85f, 5.0f, c.z, 0.7f, 5.0f, 0.7f, WALL, {150, 146, 138, 255});
-        Add(c.x + 1.85f, 5.0f, c.z, 0.7f, 5.0f, 0.7f, WALL, {150, 146, 138, 255});
-        Add(c.x, 5.6f, c.z, 4.4f, 0.6f, 0.8f, WALL, {150, 146, 138, 255});
+        Add(c.x - 1.85f, 5.0f, c.z, 0.7f, 5.0f, 0.7f, WALL, {58, 62, 72, 255}, P_METAL);
+        Add(c.x + 1.85f, 5.0f, c.z, 0.7f, 5.0f, 0.7f, WALL, {58, 62, 72, 255}, P_METAL);
+        Add(c.x, 5.6f, c.z, 4.4f, 0.6f, 0.8f, WALL, {58, 62, 72, 255}, P_METAL);
     }
+    for (float x : {-19.0f, 19.0f})   // pylons at the corners
+        for (float z : {-64.5f, -41.5f}) Add(x, 9, z, 0.9f, 9, 0.9f, WALL, {50, 54, 62, 255}, P_METAL);
 }
 
 // ---------- minigames ----------
@@ -1800,6 +1802,20 @@ void main() {
         }
         albedo = pow(col, vec3(2.2)) * pow(vcol.a, 1.4);
         if (type != 9) rough = 0.85;
+    } else if (pattern == 31) {   // hi-tech floor: brushed metal panels, glowing seams, rings of light rippling out
+        vec2 p = fragPos.xz;
+        vec2 cell = fract(p / 3.0), id = floor(p / 3.0);
+        float seam = 1.0 - smoothstep(0.0, 0.022, min(min(cell.x, cell.y), min(1.0 - cell.x, 1.0 - cell.y)));
+        float brushed = fbm(vec3(p.x * 30.0, id.y, p.y * 1.5));
+        float panel = hash3(vec3(id, 3.0));
+        albedo = base * (0.75 + 0.35 * panel) * (0.85 + 0.25 * brushed);
+        metal = 0.7; rough = 0.3 + 0.2 * brushed;
+        float r = length(p - vec2(0.0, -53.0));
+        float ring = exp(-pow((fract(r / 10.0 - time * 0.25) - 0.5) * 10.0, 2.0));
+        float top = step(0.5, gn.y);
+        vec3 glow = vec3(0.15, 0.7, 1.0);
+        emit = glow * seam * (0.35 + 2.2 * ring) * top + glow * (1.0 - top) * 0.15 * step(0.85, fract(fragPos.y * 2.0));
+        h = brushed * 0.3 - seam; bump = 0.004;
     } else if (pattern == 27) {   // pine needles: dark, clumpy, light shining through at the edges
         float f = fbm(fragPos * 1.8), g = fbm(fragPos * 7.0);
         albedo = base * (0.45 + 0.7 * f) * (0.75 + 0.4 * g);
@@ -3117,9 +3133,53 @@ static void DrawScene(bool withCharacter) {
         }
     }
 
-    if (!depthPass)   // the portals' swirling surfaces
-        for (auto& l : levels)
-            Box(Vector3Add(l.portal, {0, 0.6f + PORTAL_HALF.y, 0}), {3.0f, 3.8f, 0.08f}, l.color, 0, P_PORTAL);
+    if (!depthPass)   // the portals' swirling surfaces, framed in their colour
+        for (auto& l : levels) {
+            Vector3 c = Vector3Add(l.portal, {0, 0.6f + PORTAL_HALF.y, 0});
+            Box(c, {3.0f, 3.8f, 0.08f}, l.color, 0, P_PORTAL);
+            for (float sx : {-1.53f, 1.53f}) Box({c.x + sx, c.y + 0.4f, c.z}, {0.07f, 4.6f, 0.82f}, l.color, 0, P_GLOW);
+            Box({c.x, c.y + 2.72f, c.z}, {3.2f, 0.07f, 0.82f}, l.color, 0, P_GLOW);
+            Box({c.x, 0.03f, c.z}, {3.6f, 0.04f, 1.4f}, l.color, 0, P_GLOW);   // threshold
+        }
+    if (Vector2Distance({pl.pos.x, pl.pos.z}, {0, -53}) < 400) {   // the hi-tech lobby
+        Color cyan = {70, 210, 255, 255};
+        float t = worldTime;
+        // glowing edges of the floor and a hull with hover thrusters underneath
+        for (float z : {-66.0f, -40.0f}) Box({0, 0.02f, z + (z < -53 ? 0.06f : -0.06f)}, {42, 0.05f, 0.12f}, cyan, 0, P_GLOW);
+        for (float x : {-21.0f, 21.0f}) Box({x + (x < 0 ? 0.06f : -0.06f), 0.02f, -53}, {0.12f, 0.05f, 26}, cyan, 0, P_GLOW);
+        Box({0, -2.0f, -53}, {38, 1.6f, 22}, {44, 48, 56, 255}, 0, P_METAL);
+        Box({0, -3.2f, -53}, {30, 1.0f, 16}, {38, 42, 50, 255}, 0, P_METAL);
+        if (!depthPass)
+            for (float x : {-12.0f, 0.0f, 12.0f})
+                for (float z : {-60.0f, -46.0f}) {
+                    float f = 0.85f + 0.15f * sinf(t * 9 + x + z);
+                    Ellipsoid({x, -3.9f, z}, {1.6f, 0.35f, 1.6f}, {(unsigned char)(90 * f), (unsigned char)(200 * f), 255, 255}, P_GLOW);
+                }
+        // corner pylons: lit tips and a light running up each
+        for (float x : {-19.0f, 19.0f})
+            for (float z : {-64.5f, -41.5f}) {
+                Ellipsoid({x, 18.4f, z}, {0.45f, 0.45f, 0.45f}, cyan, P_GLOW);
+                float run = fmodf(t * 0.6f + x * 0.1f + z * 0.05f, 1.0f);
+                if (!depthPass) Box({x + (x < 0 ? 0.47f : -0.47f), 0.5f + run * 17, z}, {0.04f, 1.2f, 0.3f}, cyan, 0, P_GLOW);
+            }
+        // the hologram: a lit pad, a beam, rings turning around it and a crystal spinning above
+        if (!depthPass) {
+            Vector3 hc = {0, 0, -53};
+            Ellipsoid({hc.x, 0.03f, hc.z}, {2.2f, 0.03f, 2.2f}, {40, 120, 170, 255}, P_GLOW);
+            Ellipsoid({hc.x, 0.05f, hc.z}, {1.2f, 0.03f, 1.2f}, cyan, P_GLOW);
+            Capsule({hc.x, 0.1f, hc.z}, {hc.x, 5.5f, hc.z}, 0.06f, 0.02f, {120, 230, 255, 255}, P_GLOW);
+            for (int ring = 0; ring < 3; ring++) {
+                float rr = 1.6f + ring * 0.55f, h = 2.2f + ring * 0.9f, spin = t * (0.6f + ring * 0.35f) * (ring % 2 ? -1 : 1);
+                for (int k = 0; k < 36; k++) {
+                    float a = spin + k * 2 * PI / 36;
+                    Ellipsoid({hc.x + cosf(a) * rr, h + sinf(a * 2 + t) * 0.05f, hc.z + sinf(a) * rr}, {0.06f, 0.06f, 0.06f}, cyan, P_GLOW);
+                }
+            }
+            Matrix crystal = MatrixMultiply(MatrixMultiply(MatrixScale(0.7f, 0.7f, 0.7f), MatrixRotateXYZ({PI / 4, t * 0.8f, PI / 4})),
+                                            MatrixTranslate(hc.x, 4.6f + sinf(t * 1.5f) * 0.2f, hc.z));
+            DrawPart(cube, crystal, {0.7f, 0.7f, 0.7f}, {110, 220, 255, 255}, P_GLOW, 1);
+        }
+    }
     if (!depthPass) {
         rlDisableBackfaceCulling();
         for (auto& g : grassPatches) if (cfg.quality >= g.level) DrawPart(g.model, MatrixTranslate(g.pos.x, g.pos.y, g.pos.z), {1, 1, 1}, g.color, P_GRASS, 0);
@@ -3720,6 +3780,18 @@ int main(int argc, char** argv) {
     while (!WindowShouldClose() && !quit) {
         float frame = fminf(GetFrameTime(), 0.1f);
         animFrame++;
+        {   // creative online: everyone shares one fresh island; your own save comes back when you leave
+            bool online = client && client->connected;
+            if (online != vox::shared) {
+                if (online) { vox::Save(); vox::shared = true; vox::Generate(); }
+                else { vox::shared = false; vox::Load(); }
+                if (pl.level == CREATIVE) FullReset();
+            }
+            if (client) {
+                for (auto& e : client->voxIncoming) vox::Set(e.x, e.y, e.z, e.b);
+                client->voxIncoming.clear();
+            }
+        }
         vox::RebuildDirty(lit);
         {   // entering creative: first person with the mouse captured; leaving: back to normal, and save
             static int lastLevel = -1;
@@ -3806,6 +3878,7 @@ int main(int argc, char** argv) {
             if (voxAim && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {   // break
                 unsigned char b = vox::Get(voxHit[0], voxHit[1], voxHit[2]);
                 vox::Set(voxHit[0], voxHit[1], voxHit[2], vox::AIR);
+                if (client) client->SendBlock(voxHit[0], voxHit[1], voxHit[2], vox::AIR);
                 Burst(Vector3Add(vox::Corner(voxHit[0], voxHit[1], voxHit[2]), {0.5f, 0.5f, 0.5f}), 14, vox::SWATCH[b], 2.5f, 3, 0.07f, 0.6f, 14);
                 sfx::Play(sfx::LAND, 0.5f, 1.4f);
             }
@@ -3814,6 +3887,7 @@ int main(int argc, char** argv) {
                 bool inside = fabsf(c.x - pl.pos.x) < 0.5f + pl.half.x && fabsf(c.y - pl.pos.y) < 0.5f + pl.half.y && fabsf(c.z - pl.pos.z) < 0.5f + pl.half.z;
                 if (!inside && vox::In(voxBefore[0], voxBefore[1], voxBefore[2])) {
                     vox::Set(voxBefore[0], voxBefore[1], voxBefore[2], (unsigned char)(vox::GRASS + voxSel));
+                    if (client) client->SendBlock(voxBefore[0], voxBefore[1], voxBefore[2], vox::GRASS + voxSel);
                     sfx::Play(sfx::STEP, 0.8f, 0.8f);
                 }
             }
@@ -4329,7 +4403,7 @@ int main(int argc, char** argv) {
             Text(vox::NAMES[vox::GRASS + voxSel], sw / 2.0f, hy - 36, 26, WHITE, true);
             DrawRectangleRounded({bx - 46, 14, bw + 92, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
             Text("Creative", sw / 2.0f, 16, 30, levels[CREATIVE].color, true);
-            Text(voxFly ? "Flying" : "Building", sw / 2.0f, 52, 22, WHITE, true);
+            Text(TextFormat("%s%s", voxFly ? "Flying" : "Building", vox::shared ? "  -  shared with everyone here" : ""), sw / 2.0f, 52, 22, WHITE, true);
             if (showHelp) Text("Left click break   Right click place   1-0 or wheel  block   F fly   V view   L lobby",
                                sw / 2.0f, 104, 20, Fade(WHITE, 0.8f), true);
         } else if (IsMini(pl.level)) {   // minigame: its score and best
@@ -4370,14 +4444,17 @@ int main(int argc, char** argv) {
             for (int i = 0; i < NUM_LEVELS; i++) {
                 Vector3 at = Vector3Add(levels[i].portal, {0, 6.7f, 0});
                 if (Vector3DotProduct(Vector3Subtract(at, cam.position), camF2) <= 0) continue;
+                bool frontRow = levels[i].portal.z > -50;   // only the row you are facing, and not from far off
+                if ((frontRow ? camF2.z < 0.2f : camF2.z > -0.2f) || Vector3Distance(at, cam.position) > 30) continue;
                 Vector2 sp3 = GetWorldToScreenEx(at, cam, sw, shh);
-                Text(levels[i].name, sp3.x, sp3.y - 30, 30, levels[i].color, true);
-                if (i == OPEN_WORLD) Text("Run fast", sp3.x, sp3.y + 8, 20, WHITE, true);
-                if (i == GOLF) Text("3 holes", sp3.x, sp3.y + 8, 20, WHITE, true);
-                if (i == SKI && ghostTimes[i] <= 0) Text("Downhill", sp3.x, sp3.y + 8, 20, WHITE, true);
-                if (i == CREATIVE) Text("Build anything", sp3.x, sp3.y + 8, 20, WHITE, true);
-                if (IsMini(i)) Text(miniBest[i - LAVA_RISE] > 0 ? TextFormat("Best %d", (int)miniBest[i - LAVA_RISE]) : "Minigame", sp3.x, sp3.y + 8, 20, WHITE, true);
-                if (HasGhost(i) && ghostTimes[i] > 0) Text(TextFormat("Best %d:%05.2f", (int)ghostTimes[i] / 60, fmodf(ghostTimes[i], 60)), sp3.x, sp3.y + 8, 20, WHITE, true);
+                float ls = Clamp(12.0f / Vector3Distance(at, cam.position), 0.55f, 1.0f);   // smaller further away, so they don't overlap
+                Text(levels[i].name, sp3.x, sp3.y - 30 * ls, 30 * ls, levels[i].color, true);
+                if (i == OPEN_WORLD) Text("Run fast", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
+                if (i == GOLF) Text("3 holes", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
+                if (i == SKI && ghostTimes[i] <= 0) Text("Downhill", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
+                if (i == CREATIVE) Text("Build anything", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
+                if (IsMini(i)) Text(miniBest[i - LAVA_RISE] > 0 ? TextFormat("Best %d", (int)miniBest[i - LAVA_RISE]) : "Minigame", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
+                if (HasGhost(i) && ghostTimes[i] > 0) Text(TextFormat("Best %d:%05.2f", (int)ghostTimes[i] / 60, fmodf(ghostTimes[i], 60)), sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
             }
         }
 

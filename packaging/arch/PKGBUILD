@@ -1,7 +1,7 @@
 # Sky Obby: a multiplayer 3D obstacle course, built with raylib.
 # Builds from the files in this repository: run makepkg -si inside packaging/arch.
 pkgname=sky-obby-game
-pkgver=1.7
+pkgver=1.8
 pkgrel=1
 pkgdesc="Multiplayer 3D obstacle course"
 arch=('x86_64')

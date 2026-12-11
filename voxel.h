@@ -25,6 +25,7 @@ static unsigned char grid[NX][NY][NZ];
 struct Chunk { Model model{}; bool has = false, dirty = true; };
 static Chunk chunks[NX / CH][NZ / CH];
 static bool changed = false;
+static bool shared = false;   // online: everyone's world, not saved to this computer
 
 inline bool In(int x, int y, int z) { return x >= 0 && y >= 0 && z >= 0 && x < NX && y < NY && z < NZ; }
 inline unsigned char Get(int x, int y, int z) { return In(x, y, z) ? grid[x][y][z] : AIR; }
@@ -188,7 +189,7 @@ static bool BoxHits(Vector3 c, Vector3 h) {
 
 static std::string savePath;
 static void Save() {
-    if (!changed || savePath.empty()) return;
+    if (!changed || shared || savePath.empty()) return;
     if (FILE* f = fopen(savePath.c_str(), "wb")) {
         fwrite("VOX1", 1, 4, f);
         fwrite(grid, 1, sizeof grid, f);
