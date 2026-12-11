@@ -87,6 +87,7 @@ struct Platform {
     Vector3 pos{}, vel{};
     int fallState = 0;
     bool stayGone = false;   // a falling tile that does not come back until the game restarts
+    bool noShadow = false;   // casts no sun shadow (the lobby roof, so the hall stays bright)
     float fallTimer = 0;
 };
 struct Spinner { Vector3 c; float len, thick, height, omega, angle; bool dynamic = false; };   // dynamic: speed changes, angle is integrated
@@ -373,8 +374,24 @@ static void BuildLobby() {
         Add(c.x + 1.85f, 5.0f, c.z, 0.7f, 5.0f, 0.7f, WALL, {58, 62, 72, 255}, P_METAL);
         Add(c.x, 5.6f, c.z, 4.4f, 0.6f, 0.8f, WALL, {58, 62, 72, 255}, P_METAL);
     }
-    for (float x : {-19.0f, 19.0f})   // pylons at the corners
-        for (float z : {-64.5f, -41.5f}) Add(x, 9, z, 0.9f, 9, 0.9f, WALL, {50, 54, 62, 255}, P_METAL);
+    // the hall: solid lower and upper walls around a band of windows, a roof, and columns
+    const Color wallC = {46, 50, 58, 255};
+    const float W = 21.3f, Z0 = -66.3f, Z1 = -39.7f, ROOF = 9.0f;
+    for (float x : {-W, W}) {
+        Add(x, 3.0f, -53, 0.6f, 3.0f, 27.2f, WALL, wallC, P_METAL);                    // below the windows
+        Add(x, ROOF, -53, 0.6f, ROOF - 7.5f, 27.2f, WALL, wallC, P_METAL);              // above them
+    }
+    for (float z : {Z0, Z1}) {
+        Add(0, 3.0f, z, 43.2f, 3.0f, 0.6f, WALL, wallC, P_METAL);
+        Add(0, ROOF, z, 43.2f, ROOF - 7.5f, 0.6f, WALL, wallC, P_METAL);
+    }
+    for (float x = -18; x <= 18; x += 6)   // window frames
+        for (float z : {Z0, Z1}) Add(x, 7.5f, z, 0.35f, 4.5f, 0.6f, WALL, wallC, P_METAL);
+    for (float z = -61; z <= -45; z += 8)
+        for (float x : {-W, W}) Add(x, 7.5f, z, 0.6f, 4.5f, 0.35f, WALL, wallC, P_METAL);
+    plats[Add(0, ROOF + 0.6f, -53, 43.8f, 0.6f, 27.8f, WALL, {40, 44, 52, 255}, P_METAL)].noShadow = true;   // the roof
+    for (float x : {-19.0f, 19.0f})   // columns at the corners, floor to roof
+        for (float z : {-64.5f, -41.5f}) Add(x, ROOF, z, 0.9f, ROOF, 0.9f, WALL, {50, 54, 62, 255}, P_METAL);
 }
 
 // ---------- minigames ----------
@@ -661,7 +678,7 @@ static void FullReset() {
     pl.spawn = pl.level == OPEN_WORLD ? owStart
              : pl.level == SKI ? Vector3{SKI_CX, SkiHeight(SKI_CX, SKI_CZ - 280) + pl.half.y + 0.05f, SKI_CZ - 280}
              : pl.level == GOLF ? Vector3{GOLF_CX + golfHoles[0].tee.x - 1, golfHoles[0].teeH + pl.half.y + 0.05f, GOLF_CZ + golfHoles[0].tee.y}
-             : pl.level >= 0 ? SpawnOn(plats[levels[pl.level].startPlat]) : Vector3{0, 0.6f + pl.half.y + 0.01f, -58};
+             : pl.level >= 0 ? SpawnOn(plats[levels[pl.level].startPlat]) : Vector3{6, 0.6f + pl.half.y + 0.01f, -48};
     owCombo = 0;
     skiYaw = 0; gatesPassed = 0;
     for (auto& g : gates) g.state = 0;
@@ -3089,7 +3106,7 @@ static void DrawScene(bool withCharacter) {
     }
 
     for (auto& p : plats) {
-        if (p.pos.y < KILL_Y - 5) continue;
+        if (p.pos.y < KILL_Y - 5 || (depthPass && p.noShadow)) continue;
         Color c = p.color;
         if (p.kind == FALLING && p.fallState == 1 && sinf(worldTime * 40) > 0) c = {235, 70, 50, 255};
         Box(p.pos, p.size, c, 0, p.pat);
@@ -3158,10 +3175,17 @@ static void DrawScene(bool withCharacter) {
         // corner pylons: lit tips and a light running up each
         for (float x : {-19.0f, 19.0f})
             for (float z : {-64.5f, -41.5f}) {
-                Ellipsoid({x, 18.4f, z}, {0.45f, 0.45f, 0.45f}, cyan, P_GLOW);
                 float run = fmodf(t * 0.6f + x * 0.1f + z * 0.05f, 1.0f);
-                if (!depthPass) Box({x + (x < 0 ? 0.47f : -0.47f), 0.5f + run * 17, z}, {0.04f, 1.2f, 0.3f}, cyan, 0, P_GLOW);
+                if (!depthPass) Box({x + (x < 0 ? 0.47f : -0.47f), 0.5f + run * 7.5f, z}, {0.04f, 1.2f, 0.3f}, cyan, 0, P_GLOW);
             }
+        if (!depthPass) {   // light panels under the roof, and a ring of light over the hologram
+            for (float z : {-62.0f, -53.0f, -44.0f})
+                for (float x : {-14.0f, 0.0f, 14.0f}) if (!(x == 0 && z == -53.0f)) Box({x, 9.0f - 0.04f, z}, {8.0f, 0.06f, 1.2f}, {200, 235, 255, 255}, 0, P_GLOW);
+            for (int k = 0; k < 48; k++) {
+                float a = k * 2 * PI / 48;
+                Box({cosf(a) * 3.2f, 9.0f - 0.05f, -53 + sinf(a) * 3.2f}, {0.45f, 0.06f, 0.45f}, cyan, -a, P_GLOW);
+            }
+        }
         // the hologram: a lit pad, a beam, rings turning around it and a crystal spinning above
         if (!depthPass) {
             Vector3 hc = {0, 0, -53};
@@ -4448,6 +4472,7 @@ int main(int argc, char** argv) {
                 if ((frontRow ? camF2.z < 0.2f : camF2.z > -0.2f) || Vector3Distance(at, cam.position) > 30) continue;
                 Vector2 sp3 = GetWorldToScreenEx(at, cam, sw, shh);
                 float ls = Clamp(12.0f / Vector3Distance(at, cam.position), 0.55f, 1.0f);   // smaller further away, so they don't overlap
+                if (sp3.y < 120) continue;   // would cover the banner at the top
                 Text(levels[i].name, sp3.x, sp3.y - 30 * ls, 30 * ls, levels[i].color, true);
                 if (i == OPEN_WORLD) Text("Run fast", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);
                 if (i == GOLF) Text("3 holes", sp3.x, sp3.y + 8 * ls, 20 * ls, WHITE, true);

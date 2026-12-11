@@ -8,7 +8,8 @@ push crates, ride conveyor belts and race your friends to the golden finish.
 
 ## Features
 
-- A hi-tech lobby where you start (glowing floor, hologram, lit portals), with a portal to
+- A hi-tech lobby hall where you start (glowing floor, hologram, lit portals, a roof with
+  light panels and a band of windows looking out over the lava), with a portal to
   each of three levels:
   - **Easy**: wide platforms, small gaps and slow obstacles (5 stages)
   - **Medium**: stepping stones, moving platforms, kill bricks, a spinning sweeper, a
