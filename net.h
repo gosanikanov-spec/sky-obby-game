@@ -29,10 +29,10 @@ namespace net {
 
 static const int DEFAULT_PORT = 7777;
 static const int MAX_PLAYERS = 12;
-static const uint32_t VERSION = 5;
+static const uint32_t VERSION = 6;
 
 enum : uint8_t { HELLO = 1, WELCOME, STATE, SNAPSHOT, TRIGGER, BYE, FULL, INFO, INFO_REPLY, ADMIN, KICKED, FORCE, ANNOUNCE, LOCKED,
-                 BLOCK, BLOCK_ACK, VOX_HAVE, VOX_EDITS };
+                 BLOCK, BLOCK_ACK, VOX_HAVE, VOX_EDITS, HOOP };
 enum : uint8_t { CMD_KICK = 1, CMD_BAN, CMD_BRING, CMD_CHECKPOINT, CMD_RENAME, CMD_ANNOUNCE, CMD_LOCK, CMD_UNBAN_ALL, CMD_RESET_ALL };
 enum : uint8_t { FORCE_TELEPORT = 1, FORCE_CHECKPOINT, FORCE_RESET };
 static const uint8_t EVERYONE = 255;
@@ -65,6 +65,21 @@ struct BlockAck { uint8_t type; uint16_t id; };
 struct VoxHave { uint8_t type; uint32_t have; };                    // how many log entries this player has applied
 struct VoxEditsHdr { uint8_t type; uint32_t first; uint16_t count; };   // followed by count VoxEdits from log entry first
 static const int VOX_BATCH = 300;
+// Basketball 1 on 1: each player sends its arms (and a steal attempt); whoever has the ball, or last touched it,
+// referees the game and sends the ball, score and clocks too. The server passes these on to everyone else.
+enum : uint8_t { HOOP_ARMS = 0, HOOP_GAME = 1, HOOP_STEAL = 2 };
+struct HoopMsg {
+    uint8_t type, from, kind, game;
+    uint8_t lo, hi;                      // the two players' ids
+    uint32_t seq;
+    uint8_t holder, owner, state, needClear, pts, checkTo, scoreLo, scoreHi;   // holder/owner/checkTo are player ids, 255 none
+    uint16_t checkSeq, fbSeq;
+    float bx, by, bz, vx, vy, vz, shotClock, gameClock, wait;
+    uint8_t action, dunkType;
+    float meter, dunkT, swipe;
+    uint8_t fbColor[4];
+    char fb[40];
+};
 #pragma pack(pop)
 
 inline double Now() {
@@ -227,6 +242,11 @@ inline void RunServer(int port, std::atomic<bool>* stop, bool verbose, std::atom
                 memcpy(&m, buf, sizeof m);
                 slots[idx].lastSeen = t;
                 sendEdits(m.have, from);   // whatever they are missing
+            } else if (buf[0] == HOOP && idx >= 0 && n >= (ssize_t)sizeof(HoopMsg)) {
+                slots[idx].lastSeen = t;
+                buf[1] = (uint8_t)idx;   // who sent it
+                for (int i = 0; i < MAX_PLAYERS; i++)
+                    if (slots[i].used && i != idx) sendTo(buf, sizeof(HoopMsg), slots[i].addr);
             } else if (buf[0] == TRIGGER && idx >= 0 && n >= (ssize_t)sizeof(TriggerMsg)) {
                 slots[idx].lastSeen = t;
                 for (int i = 0; i < MAX_PLAYERS; i++)
@@ -398,6 +418,7 @@ struct Client {
     double lastHeard = 0, nextHello = 0;
     Remote remotes[MAX_PLAYERS];
     std::vector<int> triggers;
+    std::vector<HoopMsg> hoops;
     std::vector<ForceMsg> forces;
     std::vector<std::string> announcements;
     // creative: changes to apply (in log order), and our own changes not yet confirmed
@@ -507,6 +528,11 @@ struct Client {
                 memcpy(&a, buf, sizeof a);
                 for (size_t k = 0; k < voxPending.size(); k++)
                     if (voxPending[k].id == a.id) { voxPending.erase(voxPending.begin() + k); break; }
+            } else if (buf[0] == HOOP && n >= (ssize_t)sizeof(HoopMsg)) {
+                HoopMsg h;
+                memcpy(&h, buf, sizeof h);
+                h.fb[39] = 0;
+                hoops.push_back(h);
             } else if (buf[0] == TRIGGER && n >= (ssize_t)sizeof(TriggerMsg)) {
                 TriggerMsg t;
                 memcpy(&t, buf, sizeof t);
@@ -546,6 +572,12 @@ struct Client {
         voxPending.push_back(p);
     }
     void ResetVox() { voxIncoming.clear(); voxPending.clear(); voxHave = 0; }
+
+    void SendHoop(HoopMsg m) {
+        if (!connected) return;
+        m.type = HOOP;
+        Send(&m, sizeof m);
+    }
 
     void SendTrigger(int platform) {
         if (!connected) return;
