@@ -38,16 +38,18 @@ push crates, ride conveyor belts and race your friends to the golden finish.
     show where they land; a near miss throws you, a direct hit ends it
   - **Coin Rush**: a minute to grab as many coins as you can over the floor and platforms
   - **Color Floor**: a colour is called; when the bar runs out every other tile drops
-  - **Basketball**: a two-minute game of 1 on 1, against the CPU or, online, against the
-    first other player on the court. With the ball: dribble with WASD, hold Space (or the
-    left mouse button) to rise for a jumper and let go when the shot meter reaches the
-    line in the green band. A perfect release always goes in; early or late ones are graded and
-    a close defender lowers your chances. Press Space while driving at the rim to dunk
-    (two hands, a tomahawk or a windmill, then hang on the rim). On defence: Space jumps
-    to contest or block, E or a click reaches for a steal. After a basket the other side
-    takes the ball at the top of the key; after a defensive rebound or a steal you have
-    to take it back past the arc first. 24-second shot clock, threes from past the arc,
-    and three makes in a row puts you on fire
+  - **Basketball**: a two-minute game, 1 on 1 against the CPU, 3 on 3 with two CPU
+    teammates against three CPU players (press T on the court to switch), or 1 on 1
+    online against the first other player on the court. With the ball: dribble with
+    WASD, hold Space (or the left mouse button) to rise for a jumper and let go when the shot
+    meter reaches the line in the green band, press Space driving at the rim to dunk (two
+    hands, a tomahawk or a windmill), and E or Q to pass to the teammate you face (a ring
+    shows who). Pass to a teammate cutting to the rim and it becomes an alley-oop. When a
+    teammate has it, E calls for the ball. On defence: Space jumps to contest or block,
+    E or a click reaches for a steal; defenders in the lane can pick off passes. After a
+    basket the other team takes the ball at the top of the key; after a defensive
+    rebound or a steal it has to be taken back past the arc. 24-second shot clock, threes
+    from past the arc, and three makes in a row puts you on fire
 - **Creative**: a block-building mode on a floating island. Mouse to look, left click to
   break, right click to place, 1-0 or the wheel to pick from ten blocks (grass, dirt,
   stone, planks, log, bricks, sand, leaves, glass, lamp), F or a double tap of Space to

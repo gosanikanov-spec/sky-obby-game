@@ -481,25 +481,39 @@ static int courtPlat = -1;
 static float throwBaseYaw = 0;
 static Vector3 hoopRim{};
 
-// ---- Basketball: 1 on 1, against the CPU or against another player online ----
+// ---- Basketball: 1 on 1 or 3 on 3 against the CPU, or 1 on 1 against another player online ----
 static const float BB_R = 0.17f, RIM_R = 0.45f, BB_G = 14, BB_GAME = 120;
 static const float DUNK_GATHER = 0.16f, DUNK_SLAM = 0.62f, DUNK_END = 0.95f;
-enum { BB_HELD, BB_SHOT, BB_LOOSE, BB_DEAD };
+enum { BB_HELD, BB_SHOT, BB_LOOSE, BB_DEAD, BB_PASS };
 enum { ACT_DRIBBLE, ACT_SHOOT };
-// What each side's arms are doing: 0 is you, 1 your opponent.
+enum { BK_YOU, BK_CPU, BK_REMOTE };
+// What a player's arms are doing.
 struct HoopSide { int action = ACT_DRIBBLE; float meter = 0, dunkT = -1, follow = 0, swipe = 0, dribble = 0; int dunkType = 0; Vector3 dunkFrom{}; bool slammed = false; };
-static HoopSide bbSide[2];
-struct HoopCpu { Vector3 pos{}, vel{}, goal{}; float facing = PI, walk = 0, jumpY = 0, jumpV = 0, react = -1, planT = 0, swipeT = 1; bool drive = false; };
-static HoopCpu cpu;                        // the computer opponent (its feet)
-struct HoopRemote { Vector3 pos{}, vel{}; float facing = 0; bool grounded = true; };
-static HoopRemote bbRemote;                // an online opponent, as the snapshots show them
+// Everyone on the court. Index 0 is you; in 1 on 1, index 1 is the CPU or your online opponent;
+// in 3 on 3, 1 and 2 are your teammates and 3, 4, 5 the other team.
+struct Baller {
+    int team = 0, kind = BK_CPU, guard = -1, reactTo = -1;
+    Vector3 pos{}, vel{}, goal{};   // feet on the court (yours come from the player)
+    float facing = 0, walk = 0, jumpY = 0, jumpV = 0, react = -1, planT = 0, swipeT = 1, thinkT = 0;
+    bool drive = false, grounded = true;
+    HoopSide a;
+    Look look{};
+    std::string name = "CPU";
+};
+static std::vector<Baller> bb(2);
+static bool bb3 = false;                   // three on three
 static int bbOppId = -1;                   // the online opponent's id; -1 against the CPU
 static std::string bbOppName = "CPU";
-static int bbState = BB_HELD, bbHolder = 0, bbOwner = 0, bbCheckTo = 0, bbPts = 2, bbStreak = 0, bbOppScore = 0;
+static int bbState = BB_HELD, bbHolder = 0, bbOwner = 0, bbCheckTo = 0, bbPts = 2, bbStreak = 0, bbOppScore = 0, bbAssist = -1;
 static Vector3 bbBall{}, bbVel{};
-static bool bbHeld = false, bbPrevHeld = false, bbStealReq = false, bbStealSend = false;
+static bool bbHeld = false, bbPrevHeld = false, bbStealReq = false, bbStealSend = false, bbPassReq = false, bbCallReq = false;
 static bool bbScored = false, bbTouched = false, bbDunkShot = false, bbNeedClear = false, bbWaitingHost = false;
-static float bbWait = 0, bbShotClock = 24, bbGameClock = BB_GAME, bbSpin = 0, bbStealCool = 0, bbFlexT = 9, bbShake = 0;
+static float bbWait = 0, bbShotClock = 24, bbGameClock = BB_GAME, bbSpin = 0, bbStealCool = 0, bbFlexT = 9, bbShake = 0, bbCallT = 0;
+static int bbPassTo = -1;   // a pass in the air
+static unsigned bbPassChecked = 0;
+static float bbPassT = 0, bbPassDur = 1, bbPassH = 0.4f;
+static Vector3 bbPassFrom{};
+static bool bbPassOop = false;
 static char bbFeedback[40] = "";
 static Color bbFeedbackColor = {255, 255, 255, 255}, bbMeterColor = {255, 255, 255, 255};
 static float bbFeedbackT = 0, bbMeterShow = 0, bbMeterVal = 0, bbMeterWin = 0.085f;
@@ -508,34 +522,67 @@ static uint8_t bbGame = 0, bbLatestGame = 0;
 static uint16_t bbCheckSeq = 0, bbFbSeq = 0, bbFbSeen = 0;
 static float bbSendT = 0, bbResendT = 0;
 static net::HoopMsg bbLastAuth{};
-static const Look DEF_LOOK = {{200, 40, 46, 255}, {200, 40, 46, 255}, {120, 80, 56, 255}, {20, 18, 18, 255}, {240, 240, 240, 255}};
 
 static float CourtTop() { return plats[courtPlat].pos.y + plats[courtPlat].size.y * 0.5f; }
 static bool BbOnline() { return bbOppId >= 0; }
-static Vector3 SideFeet(int s) {
-    if (s == 0) return {pl.pos.x, pl.pos.y - pl.half.y, pl.pos.z};
-    if (BbOnline()) return {bbRemote.pos.x, bbRemote.pos.y - pl.half.y, bbRemote.pos.z};
-    return {cpu.pos.x, cpu.pos.y + cpu.jumpY, cpu.pos.z};
+static int BbN() { return (int)bb.size(); }
+static Vector3 Feet(int i) {
+    if (i == 0) return {pl.pos.x, pl.pos.y - pl.half.y, pl.pos.z};
+    return {bb[i].pos.x, bb[i].pos.y + bb[i].jumpY, bb[i].pos.z};
 }
-static bool SideAir(int s) { return s == 0 ? !pl.grounded : BbOnline() ? !bbRemote.grounded : cpu.jumpY > 0.05f; }
-static float SideFacing(int s) { return s == 0 ? pl.facing : BbOnline() ? bbRemote.facing : cpu.facing; }
+static Vector3 Hands(int i) { Vector3 f = Feet(i); return {f.x, f.y + pl.half.y + (bb[i].a.dunkT >= 0 ? 1.1f : 0.45f), f.z}; }
+static bool Air(int i) { return i == 0 ? !pl.grounded : bb[i].kind == BK_REMOTE ? !bb[i].grounded : bb[i].jumpY > 0.05f; }
+static float Facing(int i) { return i == 0 ? pl.facing : bb[i].facing; }
+static int TeamOf(int i) { return i < 0 || i >= BbN() ? -1 : bb[i].team; }
+static int FirstOf(int team) { for (int i = 0; i < BbN(); i++) if (bb[i].team == team) return i; return 0; }
 // The referee: whoever has the ball, or touched it last, decides what happens to it.
 static bool BbAuthority() { return !BbOnline() || bbHolder == 0 || (bbHolder < 0 && bbOwner == 0); }
-static void BbPlaceForCheck(int to) {   // the side with the ball at the top of the key, the other guarding
-    float top = CourtTop();
-    Vector3 off = {hoopRim.x, top, hoopRim.z - 8.5f}, def = {hoopRim.x, top, hoopRim.z - 6.2f}, mine = to == 0 ? off : def;
-    pl.pos = {mine.x, top + pl.half.y + 0.01f, mine.z}; pl.vel = {0, 0, 0}; pl.facing = to == 0 ? 0 : PI;
-    if (!BbOnline()) { cpu.pos = to == 1 ? off : def; cpu.vel = {0, 0, 0}; cpu.facing = to == 1 ? 0 : PI; cpu.jumpY = cpu.jumpV = 0; cpu.planT = 0.6f; cpu.react = -1; }
-    for (auto& sd : bbSide) { sd.action = ACT_DRIBBLE; sd.follow = 0; sd.meter = 0; sd.dunkT = -1; sd.swipe = 0; }
+static void BbRoster() {   // who is on the court, in which jersey
+    bool three = bb3 && !BbOnline();
+    int n = three ? 6 : 2;
+    static const char* NAMES[6] = {"You", "Jet", "Milo", "Blaze", "Knox", "Vega"};
+    Color skins[] = {{214, 162, 128, 255}, {176, 120, 86, 255}, {120, 80, 56, 255}, {232, 190, 160, 255}};
+    Color hairs[] = {{44, 30, 22, 255}, {20, 18, 18, 255}, {120, 80, 40, 255}, {170, 130, 70, 255}};
+    bb.assign(n, Baller());
+    for (int i = 0; i < n; i++) {
+        Baller& b = bb[i];
+        b.team = three ? (i < 3 ? 0 : 1) : i;
+        b.kind = i == 0 ? BK_YOU : BbOnline() ? BK_REMOTE : BK_CPU;
+        b.guard = three ? (i + 3) % 6 : 1 - i;
+        Color jersey = b.team == 0 ? Color{40, 90, 200, 255} : Color{200, 40, 46, 255};
+        b.look = {jersey, jersey, skins[(i * 3 + 1) % 4], hairs[(i + 1) % 4], {240, 240, 240, 255}};
+        b.name = three ? NAMES[i] : i == 0 ? "You" : bbOppName;
+    }
 }
-static void BbCheckBall(int to) {   // a new possession
-    bbState = BB_HELD; bbHolder = bbOwner = to; bbWait = 0; bbShotClock = 24; bbNeedClear = false;
+static void BbPlaceForCheck(int team) {   // the team with the ball spread around the arc, each defender in front of their man
+    static const Vector2 OFF[3] = {{0, -8.5f}, {-5.4f, -5.6f}, {5.4f, -5.6f}};
+    float top = CourtTop();
+    std::vector<Vector3> spot(BbN());
+    int k = 0;
+    for (int i = 0; i < BbN(); i++) if (bb[i].team == team) { spot[i] = {hoopRim.x + OFF[k % 3].x, top, hoopRim.z + OFF[k % 3].y}; k++; }
+    for (int i = 0; i < BbN(); i++) {
+        if (bb[i].team == team) continue;
+        Vector3 m = spot[bb[i].guard];
+        spot[i] = Vector3Add(m, Vector3Scale(Vector3Normalize({hoopRim.x - m.x, 0, hoopRim.z - m.z}), 2.3f));
+    }
+    for (int i = 0; i < BbN(); i++) {
+        Baller& b = bb[i];
+        Vector3 look = b.team == team ? Vector3{hoopRim.x, top, hoopRim.z} : spot[b.guard];
+        float face = atan2f(look.x - spot[i].x, look.z - spot[i].z);
+        if (i == 0) { pl.pos = {spot[i].x, top + pl.half.y + 0.01f, spot[i].z}; pl.vel = {0, 0, 0}; pl.facing = face; }
+        else if (b.kind == BK_CPU) { b.pos = spot[i]; b.vel = {0, 0, 0}; b.facing = face; b.jumpY = b.jumpV = 0; b.planT = 0.6f + i * 0.3f; b.react = -1; b.drive = false; b.goal = spot[i]; }
+        b.a = HoopSide();
+    }
+}
+static void BbCheckBall(int team) {   // a new possession for a team, from the top of the key
+    bbState = BB_HELD; bbHolder = bbOwner = FirstOf(team); bbWait = 0; bbShotClock = 24; bbNeedClear = false; bbAssist = -1;
     bbCheckSeq++;
-    BbPlaceForCheck(to);
+    BbPlaceForCheck(team);
 }
 static void BbNewGame(int first) {
+    BbRoster();
     miniScore = 0; bbOppScore = 0; bbStreak = 0; bbGameClock = BB_GAME; bbFeedbackT = bbMeterShow = 0;
-    bbHeld = bbPrevHeld = bbStealReq = false; bbWaitingHost = false;
+    bbHeld = bbPrevHeld = bbStealReq = bbPassReq = bbCallReq = false; bbWaitingHost = false;
     BbCheckBall(first);
 }
 
@@ -1341,40 +1388,55 @@ static void StepThrow() {
 
 static void BbFeedback(const char* t, Color c) { snprintf(bbFeedback, sizeof bbFeedback, "%s", t); bbFeedbackColor = c; bbFeedbackT = 1.6f; bbFbSeq++; }
 static const Color BB_GOOD = {120, 220, 255, 255}, BB_BAD = {255, 80, 70, 255};
-static void BbTurnover(const char* why, int to) {   // dead ball: the other side takes it out at the top
-    bbState = BB_DEAD; bbHolder = -1; bbWait = 1.4f; bbCheckTo = to;
-    if (to != 0) bbStreak = 0;
-    BbFeedback(why, to == 0 ? BB_GOOD : BB_BAD);
+static void BbTurnover(const char* why, int team) {   // dead ball: that team takes it out at the top
+    bbState = BB_DEAD; bbHolder = -1; bbWait = 1.4f; bbCheckTo = team;
+    if (team != 0) bbStreak = 0;
+    BbFeedback(why, team == 0 ? BB_GOOD : BB_BAD);
     sfx::Play(sfx::DEATH, 0.25f, 1.6f);
-    for (auto& sd : bbSide) sd.action = ACT_DRIBBLE;
+    for (auto& b : bb) b.a.action = ACT_DRIBBLE;
 }
-static float BbRimDist(int s) { Vector3 f = SideFeet(s); return Vector2Distance({f.x, f.z}, {hoopRim.x, hoopRim.z}); }
-static float BbContest(int s) {   // how closely side s is guarded: 0 open, 1 in their face
-    Vector3 a = SideFeet(s), d = SideFeet(1 - s);
+static float BbRimDist(int i) { Vector3 f = Feet(i); return Vector2Distance({f.x, f.z}, {hoopRim.x, hoopRim.z}); }
+static float ContestBy(int i, int j) {   // how closely j guards i
+    Vector3 a = Feet(i), d = Feet(j);
     Vector3 toDef = {d.x - a.x, 0, d.z - a.z}, toRim = {hoopRim.x - a.x, 0, hoopRim.z - a.z};
     float dist = Vector3Length(toDef), c = Clamp(1 - (dist - 0.8f) / 1.8f, 0, 1);
     if (dist > 0.01f && Vector3DotProduct(Vector3Scale(toDef, 1 / dist), Vector3Normalize(toRim)) < 0.3f) c *= 0.4f;   // beaten, or behind
-    if (SideAir(1 - s)) c = fminf(1, c * 1.3f);
+    if (Air(j)) c = fminf(1, c * 1.3f);
+    return c;
+}
+static float BbContest(int i) {   // 0 open, 1 someone in their face
+    float c = 0;
+    for (int j = 0; j < BbN(); j++) if (bb[j].team != bb[i].team) c = fmaxf(c, ContestBy(i, j));
     return c;
 }
 static float BbWindow() {   // half the width of your perfect-release window
     float d = BbRimDist(0);
     return 0.085f * (1 - 0.45f * BbContest(0)) * (d > 8.5f ? 0.55f : d > 7.4f ? 0.8f : d < 2.5f ? 1.6f : 1.0f) * (bbStreak >= 3 ? 1.3f : 1.0f);
 }
-static void BbLaunch(int s, bool make, bool airball) {   // the ball leaves side s's hands toward the rim
-    Vector3 f = SideFeet(s), d = SideFeet(1 - s);
-    float fc = SideFacing(s);
+static void BbAlert(int shooter) {   // defenders close by go up to contest
+    for (int j = 0; j < BbN(); j++)
+        if (bb[j].kind == BK_CPU && bb[j].team != bb[shooter].team && Vector2Distance({Feet(j).x, Feet(j).z}, {Feet(shooter).x, Feet(shooter).z}) < 3.2f) {
+            bb[j].react = Rand(0.1f, 0.22f); bb[j].reactTo = shooter;
+        }
+}
+static void BbLaunch(int s, bool make, bool airball) {   // the ball leaves s's hands toward the rim
+    Vector3 f = Feet(s);
+    float fc = Facing(s);
     Vector3 from = {f.x + sinf(fc) * 0.25f, f.y + pl.half.y + 1.15f, f.z + cosf(fc) * 0.25f};
-    bbSide[s].action = ACT_DRIBBLE; bbSide[s].follow = 0.6f;
+    bb[s].a.action = ACT_DRIBBLE; bb[s].a.follow = 0.6f;
     bbBall = from; bbHolder = -1; bbScored = bbDunkShot = false;
-    if (SideAir(1 - s) && Vector2Distance({d.x, d.z}, {f.x, f.z}) < 1.25f && BbContest(s) > 0.6f && Rand(0, 1) < 0.3f) {   // swatted
-        Vector3 away = Vector3Normalize({f.x - hoopRim.x + Rand(-1, 1), 0, f.z - hoopRim.z + Rand(-1, 1)});
-        bbVel = {away.x * 5, 2.5f, away.z * 5};
-        bbState = BB_LOOSE; bbOwner = 1 - s; bbTouched = true;
-        if (s == 0) bbStreak = 0;
-        BbFeedback(s == 0 ? "BLOCKED!" : "REJECTED!", s == 0 ? BB_BAD : BB_GOOD);
-        sfx::Play(sfx::LAND, 0.8f, 0.7f);
-        return;
+    for (int j = 0; j < BbN(); j++) {
+        if (bb[j].team == bb[s].team) continue;
+        Vector3 d = Feet(j);
+        if (Air(j) && Vector2Distance({d.x, d.z}, {f.x, f.z}) < 1.25f && ContestBy(s, j) > 0.6f && Rand(0, 1) < 0.3f) {   // swatted
+            Vector3 away = Vector3Normalize({f.x - hoopRim.x + Rand(-1, 1), 0, f.z - hoopRim.z + Rand(-1, 1)});
+            bbVel = {away.x * 5, 2.5f, away.z * 5};
+            bbState = BB_LOOSE; bbOwner = j; bbTouched = true;
+            if (s == 0) bbStreak = 0;
+            BbFeedback(bb[s].team == 0 ? "BLOCKED!" : "REJECTED!", bb[s].team == 0 ? BB_BAD : BB_GOOD);
+            sfx::Play(sfx::LAND, 0.8f, 0.7f);
+            return;
+        }
     }
     Vector3 target = hoopRim;
     if (make) { target.x += Rand(-0.06f, 0.06f); target.z += Rand(-0.06f, 0.06f); }
@@ -1388,7 +1450,7 @@ static void BbLaunch(int s, bool make, bool airball) {   // the ball leaves side
     sfx::Play(sfx::JUMP, 0.45f, 1.35f);
 }
 static void BbRelease() {   // your jumper: grade the timing, then let it fly
-    float m = bbSide[0].meter, contest = BbContest(0), w = BbWindow(), e = m - 0.9f, ae = fabsf(e), prob;
+    float m = bb[0].a.meter, contest = BbContest(0), w = BbWindow(), e = m - 0.9f, ae = fabsf(e), prob;
     bool green = ae < w, airball = false;
     const char* grade;
     Color gc;
@@ -1402,29 +1464,71 @@ static void BbRelease() {   // your jumper: grade the timing, then let it fly
     BbLaunch(0, Rand(0, 1) < prob, airball);
     if (green) sfx::Play(sfx::CHECKPOINT, 0.35f, 2.1f);
 }
-static void CpuRelease() {
-    float d = BbRimDist(1), prob = (d < 2.5f ? 0.68f : d < 6.75f ? 0.5f : 0.37f) * (1 - 0.6f * BbContest(1));
-    BbLaunch(1, Rand(0, 1) < prob, Rand(0, 1) < 0.04f);
+static void CpuRelease(int i) {
+    float d = BbRimDist(i), prob = (d < 2.5f ? 0.68f : d < 6.75f ? 0.5f : 0.37f) * (1 - 0.6f * BbContest(i));
+    BbLaunch(i, Rand(0, 1) < prob, Rand(0, 1) < 0.04f);
 }
 static void BbTrySteal(int thief, float chance) {   // a swipe at the ball
-    int victim = 1 - thief;
-    if (bbHolder != victim || bbState != BB_HELD || bbSide[victim].action == ACT_SHOOT || bbSide[victim].dunkT >= 0) return;
-    Vector3 a = SideFeet(thief), b = SideFeet(victim);
+    int victim = bbHolder;
+    if (victim < 0 || bb[victim].team == bb[thief].team || bbState != BB_HELD || bb[victim].a.action == ACT_SHOOT || bb[victim].a.dunkT >= 0) return;
+    Vector3 a = Feet(thief), b = Feet(victim);
     if (Vector2Distance({a.x, a.z}, {b.x, b.z}) > 1.3f || Rand(0, 1) > chance) return;
-    bbHolder = bbOwner = thief; bbNeedClear = true; bbShotClock = 24;
+    bbHolder = bbOwner = thief; bbNeedClear = true; bbShotClock = 24; bbAssist = -1;
     if (victim == 0) bbStreak = 0;
-    BbFeedback(thief == 0 ? "Stolen! Take it back" : "Stolen!", thief == 0 ? BB_GOOD : BB_BAD);
+    BbFeedback(bb[thief].team == 0 ? (thief == 0 ? "Stolen! Take it back" : "Stolen!") : "Stolen!", bb[thief].team == 0 ? BB_GOOD : BB_BAD);
     sfx::Play(sfx::LAND, 0.6f, 1.6f);
 }
 static void BbStartDunk(int s) {
-    HoopSide& h = bbSide[s];
-    h.dunkT = 0; h.dunkFrom = SideFeet(s); h.slammed = false; h.dunkType = GetRandomValue(0, 2); h.action = ACT_DRIBBLE;
-    if (s == 0) cpu.react = 0.22f;
+    HoopSide& h = bb[s].a;
+    h.dunkT = 0; h.dunkFrom = Feet(s); h.dunkFrom.y = CourtTop(); h.slammed = false; h.dunkType = GetRandomValue(0, 2); h.action = ACT_DRIBBLE;
+    BbAlert(s);
     sfx::Play(sfx::JUMP, 0.6f, 0.9f);
+}
+static bool BbCanOop(int to) { Vector3 f = Feet(to); return BbRimDist(to) < 4.2f && f.z < hoopRim.z - 0.3f && bb[to].a.dunkT < 0 && !bbNeedClear; }
+static void BbPass(int from, int to, bool lob) {   // a bounce-free chest pass, or a lob; to a cutter near the rim, an alley-oop
+    bbPassFrom = Hands(from); bbPassTo = to; bbPassT = 0; bbPassChecked = 0;
+    float d = Vector3Distance(bbPassFrom, Hands(to));
+    bbPassOop = lob && BbCanOop(to);
+    if (bbPassOop) { BbStartDunk(to); bbPassDur = DUNK_SLAM - 0.08f; bbPassH = 1.3f; }   // they take off as you throw it
+    else { bbPassDur = 0.18f + d / 15.0f; bbPassH = lob ? 1.5f : 0.12f + d * 0.03f; }
+    bbState = BB_PASS; bbHolder = -1; bbOwner = from;
+    bb[from].a.follow = 0.3f; bb[from].a.action = ACT_DRIBBLE;
+    bbBall = bbPassFrom;
+    sfx::Play(sfx::JUMP, 0.35f, 1.7f);
+}
+static void StepPass() {   // the ball on its way to a teammate; a defender in the lane can pick it off
+    bbPassT += DT;
+    float u = fminf(bbPassT / bbPassDur, 1);
+    Vector3 to = Hands(bbPassTo), p = Vector3Lerp(bbPassFrom, to, u);
+    p.y += 4 * bbPassH * u * (1 - u);
+    bbVel = Vector3Scale(Vector3Subtract(p, bbBall), 1 / DT);
+    bbBall = p;
+    bbSpin += 12 * DT;
+    for (int j = 0; j < BbN(); j++) {
+        bool lob = bbPassH > 1;   // a lob is only within reach at the far end
+        if (bb[j].team == bb[bbOwner].team || (bbPassChecked & (1u << j)) || u < (lob ? 0.6f : 0.15f) || u > 0.9f) continue;
+        Vector3 f = Feet(j);
+        if (Vector2Distance({p.x, p.z}, {f.x, f.z}) < 0.6f && p.y < f.y + (Air(j) ? 2.9f : 2.3f)) {
+            bbPassChecked |= 1u << j;
+            if (Rand(0, 1) < (lob ? 0.3f : 0.4f)) {
+                bbState = BB_HELD; bbHolder = bbOwner = j; bbNeedClear = true; bbShotClock = 24; bbAssist = -1;
+                if (bbPassOop) bb[bbPassTo].a.dunkT = -1;
+                BbFeedback(bb[j].team == 0 ? "Picked off!" : "Intercepted!", bb[j].team == 0 ? BB_GOOD : BB_BAD);
+                sfx::Play(sfx::LAND, 0.6f, 1.6f);
+                return;
+            }
+        }
+    }
+    if (u >= 1) {   // caught
+        bbAssist = bbOwner;
+        bbState = BB_HELD; bbHolder = bbOwner = bbPassTo;
+        if (bbPassOop) BbFeedback(bb[bbPassTo].team == 0 ? "ALLEY-OOP!" : "Alley-oop...", bb[bbPassTo].team == 0 ? Color{255, 200, 60, 255} : BB_BAD);
+        sfx::Play(sfx::STEP, 0.5f, 1.2f);
+    }
 }
 // The dunk: a gather step, take off, wind it up, throw it down, hang on the rim, drop.
 static void StepDunk(int s) {
-    HoopSide& h = bbSide[s];
+    HoopSide& h = bb[s].a;
     if (h.dunkT < 0) return;
     float top = CourtTop();
     Vector3 d0 = Vector3Normalize({hoopRim.x - h.dunkFrom.x, 0, hoopRim.z - h.dunkFrom.z});
@@ -1443,31 +1547,38 @@ static void StepDunk(int s) {
     }
     feet.y = fmaxf(feet.y, top);
     float face = atan2f(d0.x, d0.z);
+    Baller& b = bb[s];
     if (s == 0) { pl.pos = {feet.x, feet.y + pl.half.y, feet.z}; pl.vel = {0, 0, 0}; pl.facing = face; }
-    else { cpu.pos = {feet.x, top, feet.z}; cpu.jumpY = feet.y - top; cpu.jumpV = 0; cpu.vel = {0, 0, 0}; cpu.facing = face; }
+    else { b.pos = {feet.x, top, feet.z}; b.jumpY = feet.y - top; b.jumpV = 0; b.vel = {0, 0, 0}; b.facing = face; }
     if (t >= DUNK_SLAM && !h.slammed) {
         h.slammed = true;
-        Vector3 df = SideFeet(1 - s);
-        bbHolder = -1; bbOwner = s;
-        if (SideAir(1 - s) && Vector2Distance({df.x, df.z}, {hoopRim.x, hoopRim.z}) < 2.4f && df.y > top + 0.25f && Rand(0, 1) < 0.45f) {
-            bbBall = Vector3Add(feet, {0, pl.half.y * 2 + 0.3f, 0});
-            bbVel = {-d0.x * 6 + Rand(-2, 2), 3, -d0.z * 6 + Rand(-2, 2)};
-            bbState = BB_LOOSE; bbOwner = 1 - s; bbTouched = true;
-            if (s == 0) bbStreak = 0;
-            BbFeedback(s == 0 ? "BLOCKED AT THE RIM!" : "REJECTED AT THE RIM!", s == 0 ? BB_BAD : BB_GOOD);
-            sfx::Play(sfx::LAND, 0.8f, 0.7f);
-        } else {
-            bbBall = {hoopRim.x, hoopRim.y + 0.3f, hoopRim.z};
-            bbVel = {0, -7, 0};
-            bbState = BB_SHOT; bbTouched = true; bbScored = false; bbDunkShot = true; bbPts = 2;
-            bbFlexT = 0; bbShake = s == 0 ? 0.45f : 0.2f;
-            sfx::Play(sfx::LAND, 1.0f, 0.7f);
-            sfx::Play(sfx::BOUNCE, 0.5f, 0.6f);
+        if (bbHolder == s) {
+            bbHolder = -1; bbOwner = s;
+            int blocker = -1;
+            for (int j = 0; j < BbN(); j++) {
+                Vector3 df = Feet(j);
+                if (bb[j].team != b.team && Air(j) && Vector2Distance({df.x, df.z}, {hoopRim.x, hoopRim.z}) < 2.4f && df.y > top + 0.25f) blocker = j;
+            }
+            if (blocker >= 0 && Rand(0, 1) < 0.45f) {
+                bbBall = Vector3Add(feet, {0, pl.half.y * 2 + 0.3f, 0});
+                bbVel = {-d0.x * 6 + Rand(-2, 2), 3, -d0.z * 6 + Rand(-2, 2)};
+                bbState = BB_LOOSE; bbOwner = blocker; bbTouched = true;
+                if (s == 0) bbStreak = 0;
+                BbFeedback(b.team == 0 ? "BLOCKED AT THE RIM!" : "REJECTED AT THE RIM!", b.team == 0 ? BB_BAD : BB_GOOD);
+                sfx::Play(sfx::LAND, 0.8f, 0.7f);
+            } else {
+                bbBall = {hoopRim.x, hoopRim.y + 0.3f, hoopRim.z};
+                bbVel = {0, -7, 0};
+                bbState = BB_SHOT; bbTouched = true; bbScored = false; bbDunkShot = true; bbPts = 2;
+                bbFlexT = 0; bbShake = b.team == 0 ? 0.45f : 0.2f;
+                sfx::Play(sfx::LAND, 1.0f, 0.7f);
+                sfx::Play(sfx::BOUNCE, 0.5f, 0.6f);
+            }
         }
     }
     if (t >= DUNK_END) {
         h.dunkT = -1;
-        if (s == 0) pl.vel = {-d0.x * 1.5f, 0, -d0.z * 1.5f}; else cpu.vel = {-d0.x * 1.5f, 0, -d0.z * 1.5f};
+        if (s == 0) pl.vel = {-d0.x * 1.5f, 0, -d0.z * 1.5f}; else b.vel = {-d0.x * 1.5f, 0, -d0.z * 1.5f};
     }
 }
 static void BbBallPhysics(bool auth) {
@@ -1500,17 +1611,21 @@ static void BbBallPhysics(bool auth) {
     }
     if (auth && bbState == BB_SHOT && !bbScored && prev.y > hoopRim.y && bbBall.y <= hoopRim.y && hl < RIM_R - 0.1f) {   // through the net
         bbScored = true;
-        bool mine = bbOwner == 0;
-        if (mine) { miniScore += bbPts; bbStreak++; } else { bbOppScore += bbPts; bbStreak = 0; }
-        if (bbDunkShot) OwPopup(mine ? "SLAM DUNK!  +2" : TextFormat("%s dunks on you  +2", bbOppName.c_str()));
+        int team = bb[bbOwner].team;
+        bool mine = bbOwner == 0, ours = team == 0;
+        if (ours) miniScore += bbPts; else bbOppScore += bbPts;
+        if (mine) bbStreak++; else if (!ours) bbStreak = 0;
+        const char* who = bb[bbOwner].name.c_str();
+        if (bbDunkShot) OwPopup(mine ? "SLAM DUNK!  +2" : ours ? TextFormat("%s throws it down  +2", who) : bb3 ? TextFormat("%s dunks  +2", who) : TextFormat("%s dunks on you  +2", who));
         else if (mine) OwPopup(!bbTouched ? TextFormat("SWISH!  +%d", bbPts) : TextFormat("Bucket!  +%d", bbPts));
-        else OwPopup(TextFormat("%s scores  +%d", bbOppName.c_str(), bbPts));
-        if (mine && bbStreak == 3) BbFeedback("You're heating up!", {255, 150, 40, 255});
+        else OwPopup(TextFormat("%s scores  +%d", who, bbPts));
+        if (ours && !mine && bbAssist == 0) BbFeedback("Assist!", BB_GOOD);
+        else if (mine && bbStreak == 3) BbFeedback("You're heating up!", {255, 150, 40, 255});
         sfx::Play(sfx::GOAL, 0.45f, 1.3f);
         Burst(Vector3Add(hoopRim, {0, -0.3f, 0}), 26, mine && bbStreak >= 3 ? Color{255, 120, 30, 255} : Color{255, 255, 255, 255}, 2.5f, 1.5f, 0.04f, 0.6f, 6, true);
         bbVel.x *= 0.25f; bbVel.z *= 0.25f; bbVel.y *= 0.5f;   // the net catches it
         if (bbFlexT > 0.3f) bbFlexT = 0.6f;                    // and swings
-        bbWait = 1.5f; bbCheckTo = 1 - bbOwner;                // the other side gets the ball
+        bbWait = 1.5f; bbCheckTo = 1 - team;                   // the other team gets the ball
     }
     bool onCourt = fabsf(bbBall.x - hoopRim.x) < 8 && bbBall.z > hoopRim.z - 14 && bbBall.z < hoopRim.z + 2;
     if (onCourt && bbBall.y - BB_R < top && bbVel.y < 0 && prev.y - BB_R >= top - 0.3f) {   // the floor
@@ -1523,34 +1638,47 @@ static void BbBallPhysics(bool auth) {
     }
     if (onCourt && bbBall.y < top + BB_R + 0.02f) { float k = expf(-1.6f * DT); bbVel.x *= k; bbVel.z *= k; }   // rolling to a stop
     if (auth && bbState != BB_DEAD && bbWait <= 0 && (bbBall.y < top - 2 || (!onCourt && bbBall.y < top + 0.5f)))
-        BbTurnover("Out of bounds", 1 - bbOwner);
+        BbTurnover("Out of bounds", 1 - bb[bbOwner].team);
 }
+static bool BbLive() { return bbState == BB_LOOSE || (bbState == BB_SHOT && bbTouched && !bbScored && bbBall.y < hoopRim.y - 0.5f); }
 static void BbPickups() {   // a loose ball, or a rebound off the rim, goes to whoever gets to it first
-    bool live = bbState == BB_LOOSE || (bbState == BB_SHOT && bbTouched && !bbScored && bbBall.y < hoopRim.y - 0.5f);
-    if (!live) return;
+    if (!BbLive()) return;
     int best = -1;
     float bd = 0.8f;
-    for (int s = 0; s < 2; s++) {
-        if (bbSide[s].dunkT >= 0) continue;
-        Vector3 f = SideFeet(s);
+    for (int s = 0; s < BbN(); s++) {
+        if (bb[s].a.dunkT >= 0) continue;
+        Vector3 f = Feet(s);
         float d = Vector2Distance({bbBall.x, bbBall.z}, {f.x, f.z});
         if (d < bd && bbBall.y < f.y + 2.4f) { bd = d; best = s; }
     }
     if (best < 0) return;
-    bool offensive = best == bbOwner;
-    bbState = BB_HELD; bbHolder = best;
+    bool offensive = bb[best].team == bb[bbOwner].team, ours = bb[best].team == 0;
+    bbState = BB_HELD; bbHolder = best; bbAssist = -1;
+    const char* who = bb[best].name.c_str();
     if (offensive) {
         if (bbTouched) bbShotClock = fmaxf(bbShotClock, 14);
-        BbFeedback(best == 0 ? "Offensive rebound" : TextFormat("%s gets it back", bbOppName.c_str()), best == 0 ? BB_GOOD : BB_BAD);
+        BbFeedback(best == 0 ? "Offensive rebound" : ours ? TextFormat("%s with the board", who) : TextFormat("%s gets it back", who), ours ? BB_GOOD : BB_BAD);
     } else {
         bbShotClock = 24; bbNeedClear = true;
-        BbFeedback(best == 0 ? "Rebound! Take it back" : TextFormat("%s rebound", bbOppName.c_str()), best == 0 ? BB_GOOD : BB_BAD);
+        BbFeedback(best == 0 ? "Rebound! Take it back" : TextFormat("%s rebound", who), ours ? BB_GOOD : BB_BAD);
     }
     bbOwner = best;
     sfx::Play(sfx::STEP, 0.5f, 1.3f);
 }
-static void StepMe() {   // your controls: dribble, shoot, dunk; on defence, swipe at the ball
-    HoopSide& h = bbSide[0];
+static int BbPassTarget() {   // the teammate you are facing (or the nearest)
+    int best = -1;
+    float bs = -1e9f;
+    Vector3 me = Feet(0), fwd = {sinf(pl.facing), 0, cosf(pl.facing)};
+    for (int t = 1; t < BbN(); t++) {
+        if (bb[t].team != bb[0].team) continue;
+        Vector3 f = Feet(t), d = {f.x - me.x, 0, f.z - me.z};
+        float l = Vector3Length(d), sc = (l > 0.01f ? Vector3DotProduct(Vector3Scale(d, 1 / l), fwd) : 0) - l * 0.04f;
+        if (sc > bs) { bs = sc; best = t; }
+    }
+    return best;
+}
+static void StepMe() {   // your controls: dribble, shoot, dunk, pass; without the ball, call for it or swipe at it
+    HoopSide& h = bb[0].a;
     bool pressed = bbHeld && !bbPrevHeld, released = !bbHeld && bbPrevHeld;
     bbPrevHeld = bbHeld;
     Vector3 toRim = {hoopRim.x - pl.pos.x, 0, hoopRim.z - pl.pos.z};
@@ -1561,11 +1689,16 @@ static void StepMe() {   // your controls: dribble, shoot, dunk; on defence, swi
         float u0 = fmodf(h.dribble, 1);
         h.dribble += DT * (1.9f + 1.4f * fminf(speed / WALK, 1));
         if (h.action != ACT_SHOOT && u0 < 0.5f && fmodf(h.dribble, 1) >= 0.5f) sfx::Play(sfx::STEP, 0.3f, Rand(1.5f, 1.6f));
-        if (h.action != ACT_SHOOT && pressed) {
+        if (h.action != ACT_SHOOT && bbPassReq) {
+            int t = BbPassTarget();
+            if (t < 0) BbFeedback("No teammates: press T for 3 on 3", {255, 225, 80, 255});
+            else BbPass(0, t, BbCanOop(t));
+        } else if (h.action != ACT_SHOOT && pressed) {
             if (bbNeedClear) BbFeedback("Take it back past the arc first", {255, 225, 80, 255});
             else if (rimD < 3.6f && toward > 2.5f && pl.pos.z < hoopRim.z - 0.2f) BbStartDunk(0);   // driving at the rim: take off
             else if (pl.grounded) {   // rise up for a jumper
-                h.action = ACT_SHOOT; h.meter = 0; pl.vel.y = 6.0f; cpu.react = 0.14f;
+                h.action = ACT_SHOOT; h.meter = 0; pl.vel.y = 6.0f;
+                BbAlert(0);
                 sfx::Play(sfx::JUMP, 0.4f, 1.1f);
             }
         }
@@ -1578,136 +1711,209 @@ static void StepMe() {   // your controls: dribble, shoot, dunk; on defence, swi
         }
         if (bbHolder == 0) bbBall = Vector3Add(pl.pos, {dir.x * 0.3f, -0.2f, dir.z * 0.3f});
     }
+    bbPassReq = false;
+    if (bbCallReq) {   // a teammate has it: ask for it
+        bbCallReq = false;
+        if (bbHolder > 0 && bb[bbHolder].team == 0) { bbCallT = 1.5f; BbFeedback("Ball!", BB_GOOD); }
+    }
+    bbCallT -= DT;
     if (bbStealReq) {
         bbStealReq = false;
-        if (bbHolder == 1 && bbStealCool <= 0) {
+        if (bbHolder >= 0 && bb[bbHolder].team != 0 && bbStealCool <= 0) {
             h.swipe = 0.35f; bbStealCool = 0.7f;
             sfx::Play(sfx::JUMP, 0.3f, 1.8f);
             if (BbOnline()) bbStealSend = true; else BbTrySteal(0, 0.3f);
         }
     }
 }
-static void StepCpu() {   // the computer: attacks a spot or the rim when it has the ball, guards you when you do
-    HoopSide& h = bbSide[1];
+static void CpuWithBall(int i, Vector3& target, float& maxSp, bool& moving) {   // dribble to a spot or at the rim; pass, shoot or dunk
+    Baller& b = bb[i];
+    HoopSide& h = b.a;
     float top = CourtTop();
-    Vector3 me = SideFeet(0), rim = {hoopRim.x, top, hoopRim.z};
-    Vector3 target = cpu.pos;
+    Vector3 rim = {hoopRim.x, top, hoopRim.z}, toRim = {rim.x - b.pos.x, 0, rim.z - b.pos.z};
+    float rd = Vector3Length(toRim);
+    h.dribble += DT * 2.6f;
+    if (h.action == ACT_SHOOT) {
+        h.meter += DT / 0.55f;
+        b.facing = atan2f(toRim.x, toRim.z);
+        moving = false;
+        if (h.meter >= 0.9f) CpuRelease(i);
+        return;
+    }
+    b.planT -= DT; b.thinkT -= DT;
+    if (bbNeedClear) {
+        Vector3 out = Vector3Normalize({b.pos.x - rim.x + 0.01f, 0, b.pos.z - rim.z - 0.01f});
+        if (out.z > -0.2f) out = Vector3Normalize({out.x, 0, -0.6f});
+        b.goal = Vector3Add(rim, Vector3Scale(out, 7.6f));
+        b.drive = false;
+    } else if (b.planT <= 0 && b.planT > -0.05f) {
+        static const Vector2 SPOTS[] = {{0, -8}, {-5.2f, -5.6f}, {5.2f, -5.6f}, {-2.4f, -4.4f}, {2.4f, -4.4f}, {-6.9f, 0.3f}, {6.9f, 0.3f}, {-3.5f, -2.0f}, {3.5f, -2.0f}};
+        b.drive = Rand(0, 1) < 0.38f;
+        Vector2 sp = b.drive ? Vector2{Rand(-0.6f, 0.6f), -1.0f} : SPOTS[GetRandomValue(0, 8)];
+        b.goal = {rim.x + sp.x, top, rim.z + sp.y};
+        b.planT = Rand(1.2f, 2.6f);
+    }
+    target = b.goal; maxSp = 5.3f;
+    if (b.thinkT <= 0 && BbN() > 2) {   // look for a pass
+        b.thinkT = 0.4f;
+        int best = -1;
+        float bs = 0;
+        bool oop = false;
+        for (int t = 0; t < BbN(); t++) {
+            if (t == i || bb[t].team != b.team || bb[t].a.dunkT >= 0) continue;
+            float open = 1 - BbContest(t), sc = open;
+            bool canOop = t != 0 && bb[t].drive && BbCanOop(t) && open > 0.4f;
+            if (canOop) sc += 0.6f;
+            if (t == 0 && bbCallT > 0) sc += 2;
+            if (sc > bs) { bs = sc; best = t; oop = canOop || (t == 0 && bbCallT > 0 && BbCanOop(0)); }
+        }
+        bool pressured = BbContest(i) > 0.55f;
+        if (best >= 0 && ((best == 0 && bbCallT > 0) || (oop && Rand(0, 1) < 0.6f) || (pressured && bs > 0.5f && Rand(0, 1) < 0.5f) || (bs > 0.7f && Rand(0, 1) < 0.15f))) {
+            if (best == 0) bbCallT = 0;
+            BbPass(i, best, oop);
+            return;
+        }
+    }
+    float atGoal = Vector2Distance({b.pos.x, b.pos.z}, {b.goal.x, b.goal.z});
+    bool shoot = false;
+    if (!bbNeedClear) {
+        if (b.drive && rd < 3.2f) { if (BbContest(i) < 0.75f || Rand(0, 1) < 0.5f) { BbStartDunk(i); return; } else shoot = true; }
+        else if (!b.drive && atGoal < 0.6f && bbShotClock < 22.5f && (BbContest(i) < 0.45f || b.planT < 0.3f)) shoot = true;   // a moment into the possession
+        else if (b.planT < -1.0f || bbShotClock < 2.5f) shoot = true;
+    }
+    if (shoot && b.jumpY <= 0) { h.action = ACT_SHOOT; h.meter = 0; b.jumpV = 6; BbAlert(i); }
+    if (b.planT < -1.5f) b.planT = 0;
+}
+static void StepCpu(int i) {   // a computer player: with the ball, off it on offence, on defence, after a rebound
+    Baller& b = bb[i];
+    HoopSide& h = b.a;
+    float top = CourtTop();
+    Vector3 rim = {hoopRim.x, top, hoopRim.z}, target = b.pos;
     float maxSp = 5.0f;
     bool moving = h.dunkT < 0;
+    int ht = TeamOf(bbHolder);
     if (h.dunkT >= 0) {}
-    else if (bbHolder == 1 && bbState == BB_HELD) {   // offence
-        Vector3 toRim = {rim.x - cpu.pos.x, 0, rim.z - cpu.pos.z};
-        float rd = Vector3Length(toRim);
-        h.dribble += DT * 2.6f;
-        if (h.action == ACT_SHOOT) {
-            h.meter += DT / 0.55f;
-            cpu.facing = atan2f(toRim.x, toRim.z);
-            cpu.vel = Vector3Scale(cpu.vel, 0.9f);
-            moving = false;
-            if (h.meter >= 0.9f) CpuRelease();
-        } else {
-            cpu.planT -= DT;
-            if (bbNeedClear) {
-                Vector3 out = Vector3Normalize({cpu.pos.x - rim.x + 0.01f, 0, cpu.pos.z - rim.z - 0.01f});
-                if (out.z > -0.2f) out = Vector3Normalize({out.x, 0, -0.6f});
-                cpu.goal = Vector3Add(rim, Vector3Scale(out, 7.6f));
-                cpu.drive = false;
-            } else if (cpu.planT <= 0 && cpu.planT > -0.05f) {
-                static const Vector2 SPOTS[] = {{0, -8}, {-5.2f, -5.6f}, {5.2f, -5.6f}, {-2.4f, -4.4f}, {2.4f, -4.4f}, {-6.9f, 0.3f}, {6.9f, 0.3f}, {-3.5f, -2.0f}, {3.5f, -2.0f}};
-                cpu.drive = Rand(0, 1) < 0.38f;
-                Vector2 sp = cpu.drive ? Vector2{Rand(-0.6f, 0.6f), -1.0f} : SPOTS[GetRandomValue(0, 8)];
-                cpu.goal = {rim.x + sp.x, top, rim.z + sp.y};
-                cpu.planT = Rand(1.2f, 2.6f);
-            }
-            target = cpu.goal; maxSp = 5.3f;
-            float atGoal = Vector2Distance({cpu.pos.x, cpu.pos.z}, {cpu.goal.x, cpu.goal.z});
-            bool shoot = false;
-            if (!bbNeedClear) {
-                if (cpu.drive && rd < 3.2f) { if (BbContest(1) < 0.75f || Rand(0, 1) < 0.5f) BbStartDunk(1); else shoot = true; }
-                else if (!cpu.drive && atGoal < 0.6f && (BbContest(1) < 0.45f || cpu.planT < 0.3f)) shoot = true;
-                else if (cpu.planT < -1.0f || bbShotClock < 2.5f) shoot = true;
-            }
-            if (shoot && cpu.jumpY <= 0) { h.action = ACT_SHOOT; h.meter = 0; cpu.jumpV = 6; }
-            if (cpu.planT < -1.5f) cpu.planT = 0;
+    else if (bbHolder == i && bbState == BB_HELD) CpuWithBall(i, target, maxSp, moving);
+    else if (BbLive()) {   // the closest on each team chases the ball; the others crash the boards or get back
+        int nearest = -1;
+        float nd = 1e9f;
+        for (int t = 0; t < BbN(); t++) {
+            if (bb[t].team != b.team) continue;
+            float d = Vector2Distance({Feet(t).x, Feet(t).z}, {bbBall.x, bbBall.z});
+            if (d < nd) { nd = d; nearest = t; }
         }
-    } else if (bbState == BB_LOOSE || (bbState == BB_SHOT && bbTouched && !bbScored)) {   // chase the rebound
-        target = {bbBall.x, top, bbBall.z}; maxSp = 5.4f;
-    } else if (bbState == BB_HELD && bbHolder == 0) {   // defence: between you and the rim, and up to contest your shot
-        Vector3 away = Vector3Normalize({me.x - rim.x, 0, me.z - rim.z});
-        float rd = Vector2Distance({me.x, me.z}, {rim.x, rim.z});
-        target = Vector3Add(rim, Vector3Scale(away, fmaxf(rd - 1.3f, 0.8f)));
-        float dm = Vector2Distance({me.x, me.z}, {cpu.pos.x, cpu.pos.z});
-        if (dm < 1.1f && bbSide[0].action != ACT_SHOOT) {   // reach for it now and then
-            cpu.swipeT -= DT;
-            if (cpu.swipeT <= 0) { cpu.swipeT = Rand(0.7f, 1.5f); h.swipe = 0.35f; BbTrySteal(1, 0.18f); }
+        if (nearest == i) { target = {bbBall.x, top, bbBall.z}; maxSp = 5.4f; }
+        else target = Vector3Add(rim, Vector3Scale(Vector3Subtract(b.pos, rim), 0.7f));
+    } else if ((bbState == BB_HELD && ht == b.team) || (bbState == BB_PASS && bb[bbOwner].team == b.team)) {   // off the ball: space the floor, cut
+        b.planT -= DT;
+        if (b.planT <= 0) {
+            static const Vector2 SPOTS[] = {{0, -7.8f}, {-5.4f, -5.6f}, {5.4f, -5.6f}, {-6.9f, 0.3f}, {6.9f, 0.3f}, {-4.0f, -2.6f}, {4.0f, -2.6f}};
+            if (Rand(0, 1) < 0.3f && !bbNeedClear) { b.drive = true; b.goal = {rim.x + Rand(-1.0f, 1.0f), top, rim.z - Rand(1.0f, 1.6f)}; b.planT = 1.6f; }
+            else {
+                float bestScore = -1;
+                for (auto& sp : SPOTS) {   // the spot furthest from the ball and the others
+                    Vector3 c = {rim.x + sp.x, top, rim.z + sp.y};
+                    float near = 1e9f;
+                    for (int t = 0; t < BbN(); t++)
+                        if (t != i && bb[t].team == b.team) near = fminf(near, Vector2Distance({Feet(t).x, Feet(t).z}, {c.x, c.z}));
+                    near += Rand(0, 1.5f);
+                    if (near > bestScore) { bestScore = near; b.goal = c; }
+                }
+                b.drive = false; b.planT = Rand(1.5f, 3.0f);
+            }
         }
+        target = b.goal; maxSp = b.drive ? 5.6f : 4.5f;
+    } else if (bbState == BB_HELD || bbState == BB_PASS) {   // defence: on the ball, in front; off it, a step toward the rim
+        int man = b.guard;
+        Vector3 m = Feet(man);
+        m.y = top;
+        Vector3 toRim = Vector3Normalize({rim.x - m.x, 0, rim.z - m.z});
+        float rd = Vector2Distance({m.x, m.z}, {rim.x, rim.z});
+        if (bbHolder == man) {
+            target = Vector3Add(rim, Vector3Scale(toRim, -fmaxf(rd - 1.3f, 0.8f)));
+            float dm = Vector2Distance({m.x, m.z}, {b.pos.x, b.pos.z});
+            if (dm < 1.1f && bb[man].a.action != ACT_SHOOT) {   // reach for it now and then
+                b.swipeT -= DT;
+                if (b.swipeT <= 0) { b.swipeT = Rand(0.7f, 1.5f); h.swipe = 0.35f; BbTrySteal(i, 0.18f); }
+            }
+        } else target = Vector3Add(m, Vector3Scale(toRim, fminf(2.0f, rd * 0.35f)));
     }
-    if (cpu.react >= 0) {   // goes up to contest
-        cpu.react -= DT;
-        Vector3 at = bbSide[0].dunkT >= 0 ? rim : me;
-        if (cpu.react < 0 && Vector2Distance({at.x, at.z}, {cpu.pos.x, cpu.pos.z}) < 2.6f && cpu.jumpY <= 0) cpu.jumpV = 5.0f;
+    if (b.react >= 0) {   // goes up to contest
+        b.react -= DT;
+        int sh = b.reactTo >= 0 && b.reactTo < BbN() ? b.reactTo : 0;
+        Vector3 at = bb[sh].a.dunkT >= 0 ? rim : Feet(sh);
+        if (b.react < 0 && Vector2Distance({at.x, at.z}, {b.pos.x, b.pos.z}) < 2.8f && b.jumpY <= 0 && h.dunkT < 0) b.jumpV = 5.0f;
     }
+    if (h.dunkT >= 0) return;
     if (moving) {
-        Vector3 want = Vector3Scale(Vector3Subtract(target, cpu.pos), 4);
+        Vector3 want = Vector3Scale(Vector3Subtract(target, b.pos), 4);
         want.y = 0;
         if (Vector3Length(want) > maxSp) want = Vector3Scale(Vector3Normalize(want), maxSp);
-        Vector3 dv = Vector3Subtract(want, cpu.vel);
+        Vector3 dv = Vector3Subtract(want, b.vel);
         float acc = 22 * DT;
         if (Vector3Length(dv) > acc) dv = Vector3Scale(Vector3Normalize(dv), acc);
-        if (cpu.jumpY <= 0) cpu.vel = Vector3Add(cpu.vel, dv);
-        cpu.pos = Vector3Add(cpu.pos, Vector3Scale(cpu.vel, DT));
-        cpu.pos.x = Clamp(cpu.pos.x, hoopRim.x - 7.6f, hoopRim.x + 7.6f);
-        cpu.pos.z = Clamp(cpu.pos.z, hoopRim.z - 13.6f, hoopRim.z + 1.6f);
-        cpu.pos.y = top;
-        if (cpu.jumpV != 0 || cpu.jumpY > 0) {
-            cpu.jumpY += cpu.jumpV * DT; cpu.jumpV -= (h.action == ACT_SHOOT ? 17 : 20) * DT;
-            if (cpu.jumpY <= 0) { cpu.jumpY = 0; cpu.jumpV = 0; }
-        }
-        float sp = Vector2Length({cpu.vel.x, cpu.vel.z});
-        Vector3 look = bbHolder == 1 ? (sp > 0.5f ? Vector3Add(cpu.pos, cpu.vel) : rim) : bbState == BB_HELD ? me : bbBall;
-        if (h.action != ACT_SHOOT) cpu.facing = atan2f(look.x - cpu.pos.x, look.z - cpu.pos.z);
-        cpu.walk += fminf(sp, 13.0f) * DT * 1.75f;
+        if (b.jumpY <= 0) b.vel = Vector3Add(b.vel, dv);
+    } else b.vel = Vector3Scale(b.vel, 0.9f);
+    b.pos = Vector3Add(b.pos, Vector3Scale(b.vel, DT));
+    b.pos.x = Clamp(b.pos.x, hoopRim.x - 7.6f, hoopRim.x + 7.6f);
+    b.pos.z = Clamp(b.pos.z, hoopRim.z - 13.6f, hoopRim.z + 1.6f);
+    b.pos.y = top;
+    if (b.jumpV != 0 || b.jumpY > 0) {
+        b.jumpY += b.jumpV * DT; b.jumpV -= (h.action == ACT_SHOOT ? 17 : 20) * DT;
+        if (b.jumpY <= 0) { b.jumpY = 0; b.jumpV = 0; }
     }
+    float sp = Vector2Length({b.vel.x, b.vel.z});
+    Vector3 look;
+    if (h.action == ACT_SHOOT) look = rim;
+    else if (bbHolder == i) look = sp > 0.5f ? Vector3Add(b.pos, b.vel) : rim;
+    else if (bbState == BB_HELD && ht >= 0 && ht != b.team) look = Feet(b.guard);
+    else look = sp > 0.8f ? Vector3Add(b.pos, b.vel) : bbBall;
+    b.facing = atan2f(look.x - b.pos.x, look.z - b.pos.z);
+    b.walk += fminf(sp, 13.0f) * DT * 1.75f;
 }
 static void StepBasketball() {
     bbFeedbackT -= DT; bbMeterShow -= DT; bbStealCool -= DT; bbFlexT += DT;
-    for (auto& sd : bbSide) { sd.follow -= DT; sd.swipe = fmaxf(0, sd.swipe - DT); }
+    for (auto& b : bb) { b.a.follow -= DT; b.a.swipe = fmaxf(0, b.a.swipe - DT); }
     if (bbWaitingHost) return;
     bbGameClock -= DT;
     if (bbWait > 0) { bbWait -= DT; if (bbWait <= 0 && BbAuthority()) { BbCheckBall(bbCheckTo); return; } }
     StepMe();
-    if (!BbOnline()) StepCpu();
-    StepDunk(0);
-    if (!BbOnline()) StepDunk(1);
-    else if (bbHolder == 1) bbSide[1].dribble += DT * 2.6f;
-    if (bbState != BB_HELD) BbBallPhysics(BbAuthority());
+    for (int i = 1; i < BbN(); i++) if (bb[i].kind == BK_CPU) StepCpu(i);
+    for (int i = 0; i < BbN(); i++) if (bb[i].kind != BK_REMOTE) StepDunk(i);
+    if (BbOnline() && bbHolder == 1) bb[1].a.dribble += DT * 2.6f;
+    if (bbState == BB_PASS) StepPass();
+    else if (bbState != BB_HELD) BbBallPhysics(BbAuthority());
     if (BbAuthority()) {
         BbPickups();
         if (bbState == BB_HELD && bbNeedClear && bbHolder >= 0 && BbRimDist(bbHolder) > 6.9f) {
             bbNeedClear = false;
-            if (bbHolder == 0) BbFeedback("Cleared", BB_GOOD);
+            if (bb[bbHolder].team == 0) BbFeedback("Cleared", BB_GOOD);
         }
-        bool running = bbState == BB_HELD || ((bbState == BB_SHOT || bbState == BB_LOOSE) && !bbTouched);
+        bool running = bbState == BB_HELD || bbState == BB_PASS || ((bbState == BB_SHOT || bbState == BB_LOOSE) && !bbTouched);
         if (running && bbWait <= 0) {
             bbShotClock -= DT;
-            if (bbShotClock <= 0) BbTurnover("Shot clock violation", bbHolder >= 0 ? 1 - bbHolder : 1 - bbOwner);
+            if (bbShotClock <= 0) BbTurnover("Shot clock violation", 1 - bb[bbHolder >= 0 ? bbHolder : bbOwner].team);
         }
     }
-    if (bbSide[0].dunkT < 0) {   // bodies bump; keep to the court
-        Vector3 o = SideFeet(1);
-        Vector3 sep = {pl.pos.x - o.x, 0, pl.pos.z - o.z};
-        float sd = Vector3Length(sep);
-        if (sd < 0.75f && sd > 0.001f) {
+    for (int i = 0; i < BbN(); i++)   // bodies bump
+        for (int j = i + 1; j < BbN(); j++) {
+            if (bb[i].a.dunkT >= 0 || bb[j].a.dunkT >= 0) continue;
+            Vector3 a = Feet(i), c = Feet(j), sep = {a.x - c.x, 0, a.z - c.z};
+            float sd = Vector3Length(sep);
+            if (sd >= 0.75f || sd < 0.001f) continue;
             Vector3 n = Vector3Scale(sep, 1 / sd);
-            bool cpuMoves = !BbOnline() && bbSide[1].dunkT < 0;
-            float push = (0.75f - sd) * (cpuMoves ? 0.5f : 1.0f);
-            pl.pos = Vector3Add(pl.pos, Vector3Scale(n, push));
-            if (cpuMoves) cpu.pos = Vector3Subtract(cpu.pos, Vector3Scale(n, push));
+            bool im = bb[i].kind != BK_REMOTE, jm = bb[j].kind != BK_REMOTE;
+            float push = (0.75f - sd) * (im && jm ? 0.5f : 1.0f);
+            if (im) { if (i == 0) pl.pos = Vector3Add(pl.pos, Vector3Scale(n, push)); else bb[i].pos = Vector3Add(bb[i].pos, Vector3Scale(n, push)); }
+            if (jm) { if (j == 0) pl.pos = Vector3Subtract(pl.pos, Vector3Scale(n, push)); else bb[j].pos = Vector3Subtract(bb[j].pos, Vector3Scale(n, push)); }
         }
+    if (bb[0].a.dunkT < 0) {   // keep to the court
         pl.pos.x = Clamp(pl.pos.x, hoopRim.x - 7.6f, hoopRim.x + 7.6f);
         pl.pos.z = Clamp(pl.pos.z, hoopRim.z - 13.6f, hoopRim.z + 1.6f);
     }
-    if (bbGameClock <= 0 && bbState != BB_SHOT && bbSide[0].dunkT < 0 && bbSide[1].dunkT < 0) FinishMini();   // the final buzzer
+    bool dunking = false;
+    for (auto& b : bb) dunking = dunking || b.a.dunkT >= 0;
+    if (bbGameClock <= 0 && bbState != BB_SHOT && bbState != BB_PASS && !dunking) FinishMini();   // the final buzzer
 }
 
 // The rules of each minigame, run after the player moves.
@@ -3422,11 +3628,11 @@ static void DrawBodyPiece(const Piece& q) {
 }
 
 static void SkinBody(const Matrix* bone);
-static int HoopSideOf(int animId) {   // which side of the basketball game a character is: 0 you, 1 your opponent
-    if (animId == -1) return 0;
-    if (animId == -3 && !BbOnline()) return 1;
-    if (BbOnline() && animId == bbOppId) return 1;
-    return -1;
+static int HoopSideOf(int animId) {   // which basketball player a character is: 0 you, then the CPUs or your online opponent
+    if (animId == -1) return bb.empty() ? -1 : 0;
+    if (BbOnline()) return animId == bbOppId && BbN() > 1 ? 1 : -1;
+    int i = -10 - animId;
+    return i >= 1 && i < BbN() && bb[i].kind == BK_CPU ? i : -1;
 }
 static void DunkRig(Rig& r, float t, int type) {   // two hands, a one-hand tomahawk, or a windmill
     if (t < DUNK_GATHER) {   // the gather: sink into the legs, ball at the chest
@@ -3453,7 +3659,7 @@ static void DunkRig(Rig& r, float t, int type) {   // two hands, a one-hand toma
     }
 }
 static void HoopRig(Rig& r, int s, bool air) {
-    HoopSide& h = bbSide[s];
+    HoopSide& h = bb[s].a;
     if (h.dunkT >= 0) { DunkRig(r, h.dunkT, h.dunkType); return; }
     if (h.action == ACT_SHOOT) { float m = fminf(h.meter, 1); for (int k = 0; k < 2; k++) { r.arm[k] = 1.9f + 0.9f * m; r.elbow[k] = 1.7f - 0.6f * m; } }
     else if (h.follow > 0) { r.arm[1] = 2.9f; r.elbow[1] = 0.05f; r.arm[0] = 2.3f; r.elbow[0] = 0.6f; }
@@ -3463,7 +3669,7 @@ static void HoopRig(Rig& r, int s, bool air) {
         r.arm[0] = 0.25f + 0.35f * lift; r.elbow[0] = 0.5f + 0.4f * lift;
         r.lean += 0.12f;
         for (int k = 0; k < 2; k++) r.knee[k] += 0.15f;
-    } else if (bbState == BB_HELD) {   // guarding: knees bent, hands up; arms high in the air
+    } else if (bbState == BB_HELD && bbHolder >= 0 && bb[bbHolder].team != bb[s].team) {   // guarding: knees bent, hands up; arms high in the air
         for (int k = 0; k < 2; k++) {
             r.arm[k] = air ? 2.9f : 1.25f; r.elbow[k] = air ? 0.1f : 0.7f;
             if (!air) { r.knee[k] += 0.35f; r.leg[k] += 0.2f; }
@@ -3522,7 +3728,7 @@ static void DrawCharacter(const Pose& p, const Look& lk, int animId, int mode) {
         }
     }
     if (mode == BASKETBALL && HoopSideOf(animId) >= 0 && bbHolder == HoopSideOf(animId) && bbState == BB_HELD) {   // the ball in the hands, or bouncing
-        HoopSide& h = bbSide[HoopSideOf(animId)];
+        HoopSide& h = bb[HoopSideOf(animId)].a;
         Vector3 wl = Vector3Transform(BodyLocal(Side(J_WRIST, -1)), MatrixMultiply(bone[11], world));
         Vector3 wr = Vector3Transform(BodyLocal(Side(J_WRIST, 1)), MatrixMultiply(bone[12], world));
         Vector3 el = Vector3Transform(BodyLocal(Side(J_ELBOW, -1)), MatrixMultiply(bone[11], world));
@@ -3620,7 +3826,6 @@ static void BbNetFrame(float frame) {
         pl.finished = false; pl.time = 0;
         if (id >= 0) {
             bbOppName = opp->name;
-            bbRemote.pos = opp->pose.pos; bbRemote.vel = {0, 0, 0};
             if (myId < id) { bbGame = (uint8_t)(std::max(bbGame, bbLatestGame) + 1); BbNewGame(0); }
             else { BbNewGame(1); bbWaitingHost = true; }
             OwPopup(TextFormat("1 on 1 vs %s", bbOppName.c_str()));
@@ -3631,15 +3836,17 @@ static void BbNetFrame(float frame) {
         }
     }
     if (bbOppId < 0) { client->hoops.clear(); return; }
-    if (frame > 0) bbRemote.vel = Vector3Lerp(bbRemote.vel, Vector3Scale(Vector3Subtract(opp->pose.pos, bbRemote.pos), 1 / frame), 0.3f);
-    bbRemote.pos = opp->pose.pos; bbRemote.facing = opp->pose.facing; bbRemote.grounded = opp->pose.grounded;
+    Baller& rb = bb[1];
+    Vector3 np = {opp->pose.pos.x, opp->pose.pos.y - pl.half.y, opp->pose.pos.z};
+    if (frame > 0) rb.vel = Vector3Lerp(rb.vel, Vector3Scale(Vector3Subtract(np, rb.pos), 1 / frame), 0.3f);
+    rb.pos = np; rb.jumpY = 0; rb.facing = opp->pose.facing; rb.grounded = opp->pose.grounded;
     uint8_t lo = (uint8_t)std::min(myId, bbOppId), hi = (uint8_t)std::max(myId, bbOppId);
     auto sideOf = [&](uint8_t pid) { return pid == 255 ? -1 : pid == myId ? 0 : 1; };
     auto idOf = [&](int side) { return (uint8_t)(side < 0 ? 255 : side == 0 ? myId : bbOppId); };
     for (auto& m : client->hoops) {
         if (m.from != bbOppId || m.lo != lo || m.hi != hi) continue;
         if (m.kind == net::HOOP_STEAL) { if (BbAuthority() && !pl.finished && !bbWaitingHost) BbTrySteal(1, 0.3f); continue; }
-        HoopSide& o = bbSide[1];
+        HoopSide& o = bb[1].a;
         o.action = m.action; o.meter = m.meter; o.dunkT = m.dunkT; o.dunkType = m.dunkType; o.swipe = m.swipe;
         if (m.kind != net::HOOP_GAME) continue;
         bbLatestGame = m.game;
@@ -3671,7 +3878,7 @@ static void BbNetFrame(float frame) {
     client->hoops.clear();
     net::HoopMsg m = {};
     m.lo = lo; m.hi = hi; m.game = bbGame;
-    HoopSide& me = bbSide[0];
+    HoopSide& me = bb[0].a;
     m.action = (uint8_t)me.action; m.meter = me.meter; m.dunkT = me.dunkT; m.dunkType = (uint8_t)me.dunkType; m.swipe = me.swipe;
     if (bbStealSend) { bbStealSend = false; m.kind = net::HOOP_STEAL; client->SendHoop(m); }
     bbSendT -= frame;
@@ -3894,12 +4101,22 @@ static void DrawScene(bool withCharacter) {
             arc(cx, rz, 1.25f, -PI / 2, PI / 2, 10);   // the restricted area
         }
     }
-    if (pl.level == BASKETBALL) {   // the loose ball, and the CPU
+    if (pl.level == BASKETBALL) {   // the ball when nobody holds it, the CPU players, and a ring under the teammate you would pass to
         if (bbState != BB_HELD) DrawBasketball(bbBall, bbSpin);
-        if (!BbOnline()) {
-            Pose dp = {{cpu.pos.x, cpu.pos.y + pl.half.y + cpu.jumpY, cpu.pos.z}, cpu.facing, cpu.walk, Clamp(Vector2Length({cpu.vel.x, cpu.vel.z}) / WALK, 0, 1),
-                       cpu.jumpV, cpu.jumpY <= 0, false, {0, 1, 0}, 0};
-            DrawCharacter(dp, DEF_LOOK, -3, BASKETBALL);
+        for (int i = 1; i < BbN(); i++) {
+            Baller& b = bb[i];
+            if (b.kind != BK_CPU) continue;
+            Pose dp = {{b.pos.x, b.pos.y + pl.half.y + b.jumpY, b.pos.z}, b.facing, b.walk, Clamp(Vector2Length({b.vel.x, b.vel.z}) / WALK, 0, 1),
+                       b.jumpV, b.jumpY <= 0, false, {0, 1, 0}, 0};
+            DrawCharacter(dp, b.look, -10 - i, BASKETBALL);
+        }
+        if (!depthPass && bbHolder == 0 && bbState == BB_HELD && BbN() > 2) {
+            int t = BbPassTarget();
+            if (t > 0) {
+                Vector3 f = Feet(t);
+                float pulse = 0.85f + 0.15f * sinf(worldTime * 8);
+                Ellipsoid({f.x, CourtTop() + 0.02f, f.z}, {0.6f * pulse, 0.01f, 0.6f * pulse}, BbCanOop(t) ? Color{255, 190, 60, 255} : Color{90, 200, 255, 255}, P_GLOW);
+            }
         }
     }
     if (!depthPass && volcano.meshCount) {
@@ -4752,8 +4969,17 @@ int main(int argc, char** argv) {
         if (pl.level == BASKETBALL && !menuOpen) {   // Space or the left mouse button shoots; the camera looks toward the hoop
             bool offence = bbHolder == 0;   // with the ball Space shoots; without it Space jumps and E or a click swipes for a steal
             bbHeld = alive && offence && (IsKeyDown(KEY_SPACE) || IsMouseButtonDown(MOUSE_BUTTON_LEFT));
-            if (alive && !offence && (IsKeyPressed(KEY_E) || IsKeyPressed(KEY_F) || IsMouseButtonPressed(MOUSE_BUTTON_LEFT))) bbStealReq = true;
-            jumpHeld = alive && !offence && bbSide[0].dunkT < 0 && IsKeyDown(KEY_SPACE);
+            bool ours = bbHolder >= 0 && bb[bbHolder].team == 0, passKey = IsKeyPressed(KEY_E) || IsKeyPressed(KEY_Q);
+            if (alive && offence && passKey) bbPassReq = true;                          // pass
+            else if (alive && ours && !offence && passKey) bbCallReq = true;            // call for it
+            else if (alive && !ours && (passKey || IsKeyPressed(KEY_F) || IsMouseButtonPressed(MOUSE_BUTTON_LEFT))) bbStealReq = true;   // reach for it
+            jumpHeld = alive && !offence && bb[0].a.dunkT < 0 && IsKeyDown(KEY_SPACE);
+            if (IsKeyPressed(KEY_T) && !BbOnline()) {   // switch between 1 on 1 and 3 on 3
+                bb3 = !bb3;
+                BbNewGame(0);
+                pl.finished = false; pl.time = 0;
+                OwPopup(bb3 ? "3 on 3" : "1 on 1");
+            }
             if (!shiftLock && !IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
                 float target = atan2f(hoopRim.x - pl.pos.x, hoopRim.z - pl.pos.z) * 0.5f;
                 camYaw += atan2f(sinf(target - camYaw), cosf(target - camYaw)) * fminf(1.0f, 3 * frame);
@@ -4788,7 +5014,7 @@ int main(int argc, char** argv) {
             }
             jumpHeld = false;
         }
-        if (alive && IsKeyPressed(KEY_SPACE) && (pl.level != BASKETBALL || (bbHolder != 0 && bbSide[0].dunkT < 0))) pl.jumpBuf = 0.12f;
+        if (alive && IsKeyPressed(KEY_SPACE) && (pl.level != BASKETBALL || (bbHolder != 0 && bb[0].a.dunkT < 0))) pl.jumpBuf = 0.12f;
         if (alive && IsKeyPressed(KEY_R)) {   // R: back to the checkpoint; restarts a ski run; nothing to reset in golf or throwing
             if (pl.level == SKI) FullReset();
             else if (pl.level != GOLF && !IsThrowGame(pl.level) && pl.level != CREATIVE && pl.level != BASKETBALL) Die();
@@ -4904,7 +5130,7 @@ int main(int argc, char** argv) {
         toastTimer -= frame;
         if (pl.tumble > 0) { pl.tumble -= frame; pl.tumbleAngle += 13 * frame; } else pl.tumbleAngle = 0;
 
-        if (pl.level == SKI || pl.level == GOLF || IsThrowGame(pl.level) || (pl.level == BASKETBALL && (bbSide[0].action == ACT_SHOOT || bbSide[0].dunkT >= 0 || bbSide[0].follow > 0))) {}   // these modes set the facing themselves
+        if (pl.level == SKI || pl.level == GOLF || IsThrowGame(pl.level) || (pl.level == BASKETBALL && (bb[0].a.action == ACT_SHOOT || bb[0].a.dunkT >= 0 || bb[0].a.follow > 0))) {}   // these modes set the facing themselves
         else if (shiftLock) pl.facing = camYaw;
         else if (Vector3Length(wish) > 0) {
             float target = atan2f(wish.x, wish.z);
@@ -5175,6 +5401,13 @@ int main(int argc, char** argv) {
         int mins = (int)(pl.time / 60);
         float secs = fmodf(pl.time, 60);
 
+        if (pl.level == BASKETBALL && BbN() > 2)   // names over the CPU players: blue your team, red theirs
+            for (int i = 1; i < BbN(); i++) {
+                Vector3 head = Vector3Add(Feet(i), {0, pl.half.y * 2 + 0.45f, 0});
+                if (Vector3DotProduct(Vector3Subtract(head, cam.position), camF) <= 0) continue;
+                Vector2 sp2 = GetWorldToScreenEx(head, cam, sw, shh);
+                Text(bb[i].name.c_str(), sp2.x, sp2.y, 18, bb[i].team == 0 ? Color{140, 200, 255, 255} : Color{255, 130, 120, 255}, true);
+            }
         for (auto& rv : remoteViews) {   // name tags
             if (rv.dead) continue;
             Vector3 head = Vector3Add(rv.pose.pos, {0, 1.25f, 0});
@@ -5264,7 +5497,7 @@ int main(int argc, char** argv) {
                               : pl.level == METEOR ? TextFormat("Survived  %.1f s", pl.time)
                               : pl.level == COIN_RUSH ? TextFormat("Coins  %d     %d s left", (int)miniScore, std::max(0, 60 - (int)pl.time))
                               : pl.level == COLOR_FLOOR ? TextFormat("Rounds  %d", colorRound)
-                              : pl.level == BASKETBALL ? TextFormat("YOU %d  -  %d %s      %d:%02d", (int)miniScore, bbOppScore, bbOppName.c_str(), std::max(0, (int)ceilf(bbGameClock)) / 60, std::max(0, (int)ceilf(bbGameClock)) % 60)
+                              : pl.level == BASKETBALL ? TextFormat(BbN() > 2 ? "HOME %d  -  %d AWAY%s      %d:%02d" : "YOU %d  -  %d %s      %d:%02d", (int)miniScore, bbOppScore, BbN() > 2 ? "" : bbOppName.c_str(), std::max(0, (int)ceilf(bbGameClock)) / 60, std::max(0, (int)ceilf(bbGameClock)) % 60)
                               : TextFormat("Score  %d     throw %d / 10", (int)miniScore, std::min(throwIdx + 1, 10));
             DrawRectangleRounded({bx - 46, 14, bw + 92, 70}, 0.3f, 10, Fade(BLACK, 0.4f));
             Text(name, sw / 2.0f, 16, 30, levels[pl.level].color, true);
@@ -5279,7 +5512,10 @@ int main(int argc, char** argv) {
                              : pl.level == METEOR ? "Watch for the red circles. Don't get hit!"
                              : pl.level == COIN_RUSH ? "Grab as many coins as you can in a minute"
                              : pl.level == COLOR_FLOOR ? "Stand on the called colour before the others drop"
-                             : pl.level == BASKETBALL ? bbHolder == 0 ? "Hold Space to shoot, let go at the top of the meter.  Space while driving at the rim: dunk" : "Defence: Space to jump and contest, E or click to reach for a steal"
+                             : pl.level == BASKETBALL ? bbHolder == 0 ? (BbN() > 2 ? "Space: shoot (let go at the top of the meter), dunk driving at the rim.  E: pass    T: 1 on 1" : "Space: shoot (let go at the top of the meter), dunk driving at the rim.  T: 3 on 3")
+                                                       : bbHolder >= 0 && bb[bbHolder].team == 0 ? "E: call for the ball.  Cut to the rim for an alley-oop"
+                                                       : bbHolder < 0 ? (bbState == BB_LOOSE ? "Loose ball: go get it!" : "")
+                                                       : "Defence: Space to jump and contest, E or click to reach for a steal"
                              : "A/D  aim    hold Space  power, let go  throw";
             if (showHelp) Text(help, sw / 2.0f, shh - 30.0f, 20, Fade(WHITE, 0.75f), true);
             if (pl.level == BASKETBALL && !pl.finished) {   // shot clock, streak, the shot meter beside you, the release feedback
@@ -5287,14 +5523,14 @@ int main(int argc, char** argv) {
                 Text(TextFormat("%d", (int)ceilf(fmaxf(bbShotClock, 0))), sw - 85.0f, 100, 46, bbShotClock < 5 ? Color{255, 70, 60, 255} : Color{255, 190, 60, 255}, true);
                 Text("SHOT CLOCK", sw - 85.0f, 150, 14, {200, 200, 200, 255}, true);
                 if (bbStreak >= 3) Text(TextFormat("ON FIRE  x%d", bbStreak), sw / 2.0f, 96, 30, {255, 140, 40, 255}, true);
-                Text(bbHolder == 0 ? "OFFENCE" : bbHolder == 1 ? "DEFENCE" : "", sw - 85.0f, 180, 18, bbHolder == 0 ? Color{255, 200, 90, 255} : Color{140, 200, 255, 255}, true);
+                Text(bbHolder >= 0 && bb[bbHolder].team == 0 ? "OFFENCE" : bbHolder >= 0 ? "DEFENCE" : "", sw - 85.0f, 180, 18, bbHolder == 0 ? Color{255, 200, 90, 255} : Color{140, 200, 255, 255}, true);
                 if (bbNeedClear && bbHolder == 0) Text("Take it back past the arc", sw / 2.0f, shh * 0.3f + 48, 24, {255, 225, 80, 255}, true);
                 if (bbWaitingHost) Text(TextFormat("Waiting for %s to start the game", bbOppName.c_str()), sw / 2.0f, shh * 0.4f, 30, WHITE, true);
-                bool shooting = bbSide[0].action == ACT_SHOOT;
+                bool shooting = bb[0].a.action == ACT_SHOOT;
                 if (shooting || bbMeterShow > 0) {
                     Vector2 sp = GetWorldToScreenEx(Vector3Add(pl.pos, {0, 0.4f, 0}), cam, sw, shh);
                     float H = 150, W = 16, x = sp.x + 70, yb = sp.y + H / 2, px = H / 1.2f;
-                    float val = fminf(shooting ? bbSide[0].meter : bbMeterVal, 1.2f), win = shooting ? BbWindow() : bbMeterWin;
+                    float val = fminf(shooting ? bb[0].a.meter : bbMeterVal, 1.2f), win = shooting ? BbWindow() : bbMeterWin;
                     DrawRectangleRounded({x - 4, yb - H - 4, W + 8, H + 8}, 0.4f, 6, {10, 10, 12, 210});
                     DrawRectangle((int)x, (int)(yb - (0.9f + win) * px), (int)W, (int)(2 * win * px), {60, 220, 100, 230});
                     DrawRectangle((int)x, (int)(yb - val * px), (int)W, (int)(val * px), shooting ? Color{255, 255, 255, 200} : bbMeterColor);
@@ -5405,7 +5641,7 @@ int main(int argc, char** argv) {
                                  : pl.level == COIN_RUSH ? "coins" : pl.level == COLOR_FLOOR ? "rounds" : "points";
                 bool top = (pl.level == LAVA_RISE && miniScore > 100) || (pl.level == BOUNCE_CLIMB && miniScore > 150);
                 Text(top ? "You reached the top!" : pl.level == COIN_RUSH && pl.time >= 59.9f ? "Time's up!" : pl.level == BASKETBALL ? (miniScore > bbOppScore ? "You win!" : miniScore < bbOppScore ? "You lose" : "Tie game") : "Game over", sw / 2.0f, y + 30, 50, {255, 210, 70, 255}, true);
-                Text(pl.level == BASKETBALL ? TextFormat("%d - %d  vs %s", (int)miniScore, bbOppScore, bbOppName.c_str()) : TextFormat("%d %s", sc, what), sw / 2.0f, y + 110, 30, WHITE, true);
+                Text(pl.level == BASKETBALL ? (BbN() > 2 ? TextFormat("Home %d - %d Away", (int)miniScore, bbOppScore) : TextFormat("%d - %d  vs %s", (int)miniScore, bbOppScore, bbOppName.c_str())) : TextFormat("%d %s", sc, what), sw / 2.0f, y + 110, 30, WHITE, true);
                 if (miniNewBest) Text("New best!", sw / 2.0f, y + 155, 28, {120, 220, 255, 255}, true);
                 else Text(TextFormat("Best %d", (int)miniBest[MiniIndex(pl.level)]), sw / 2.0f, y + 155, 26, {150, 215, 255, 255}, true);
             } else if (pl.level == GOLF) {
