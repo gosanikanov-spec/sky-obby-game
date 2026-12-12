@@ -5,11 +5,13 @@
 #
 #   ./packaging/macos/make-app.sh            builds "Sky Obby.app" in the repository folder
 #   ./packaging/macos/make-app.sh --install  also copies it into /Applications
+#   ./packaging/macos/make-app.sh --no-build wraps an obby binary already built (the release build does this)
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 RAYLIB="$ROOT/packaging/macos/raylib"
 
+if [ "$1" != "--no-build" ]; then
 if ! xcode-select -p >/dev/null 2>&1; then
     echo "Apple's command line tools are missing: run  xcode-select --install  and try again."
     exit 1
@@ -25,6 +27,7 @@ echo "Building the game..."
 clang++ -std=c++17 -O2 main.cpp -o obby -I. -I"$RAYLIB/src" "$RAYLIB/src/libraylib.a" \
     -framework Cocoa -framework IOKit -framework CoreVideo -framework OpenGL \
     -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -framework QuartzCore
+fi
 
 VERSION=$(grep '^pkgver=' packaging/arch/PKGBUILD | cut -d= -f2)
 APP="$ROOT/Sky Obby.app"

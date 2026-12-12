@@ -1,0 +1,63 @@
+# Builds Sky Obby.app for Macs with Apple silicon and Intel, packs it into a .dmg and
+# attaches it to a GitHub release. Runs when a version tag (v2.3, v2.4...) is pushed,
+# or by hand from the Actions tab.
+name: Mac .dmg
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build raylib 6.2 for both processors
+        run: |
+          git clone --depth 1 --branch 6.2 https://github.com/raysan5/raylib.git raylib
+          for arch in arm64 x86_64; do
+            cp -R raylib/src rl-$arch
+            make -C rl-$arch PLATFORM=PLATFORM_DESKTOP CUSTOM_CFLAGS="-arch $arch -mmacosx-version-min=11.0" -j4
+          done
+
+      - name: Build the game (universal)
+        run: |
+          for arch in arm64 x86_64; do
+            clang++ -std=c++17 -O2 -arch $arch -mmacosx-version-min=11.0 main.cpp -o obby-$arch -I. -Irl-$arch rl-$arch/libraylib.a \
+              -framework Cocoa -framework IOKit -framework CoreVideo -framework OpenGL \
+              -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -framework QuartzCore
+          done
+          lipo -create obby-arm64 obby-x86_64 -output obby
+          lipo -info obby
+
+      - name: Make the app and the .dmg
+        run: |
+          ./packaging/macos/make-app.sh --no-build
+          VERSION=$(grep '^pkgver=' packaging/arch/PKGBUILD | cut -d= -f2)
+          mkdir dmg
+          cp -R "Sky Obby.app" dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname "Sky Obby" -srcfolder dmg -ov -format UDZO "SkyObby-$VERSION.dmg"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in v*) ;; *) TAG="v$VERSION" ;; esac
+          NOTES="Sky Obby $VERSION for Mac (Apple silicon and Intel, macOS 11 or later).
+
+          Open the .dmg and drag Sky Obby into Applications. The app is not notarized by Apple, so the
+          first time: open it, click Done, then go to System Settings > Privacy & Security and click
+          Open Anyway (or right-click the app and choose Open on older macOS)."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "SkyObby-$VERSION.dmg" --clobber
+          else
+            gh release create "$TAG" "SkyObby-$VERSION.dmg" --title "Sky Obby $VERSION" --notes "$NOTES"
+          fi
