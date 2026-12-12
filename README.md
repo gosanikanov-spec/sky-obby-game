@@ -115,13 +115,12 @@ bring players, announce messages and lock the server.
 
 All platforms need a C++17 compiler and raylib 6.2.
 
-**macOS** (Homebrew):
+**macOS**: build the app (it fetches and builds raylib 6.2 the first time; run it again
+after `git pull` to update):
 
 ```
-brew install raylib
-clang++ -std=c++17 -O2 main.cpp -o obby -I/opt/homebrew/include /opt/homebrew/lib/libraylib.a \
-  -framework Cocoa -framework IOKit -framework CoreVideo -framework OpenGL \
-  -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -framework QuartzCore
+xcode-select --install                       # once, if the command line tools are missing
+./packaging/macos/make-app.sh --install      # builds Sky Obby.app and copies it to /Applications
 ```
 
 **Arch Linux**: use the PKGBUILD in [`packaging/arch`](packaging/arch):
