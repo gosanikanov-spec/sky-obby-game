@@ -1,9 +1,11 @@
 # Builds Sky Obby.app for Macs with Apple silicon and Intel, packs it into a .dmg and
-# attaches it to a GitHub release. Runs when a version tag (v2.3, v2.4...) is pushed,
-# or by hand from the Actions tab.
+# attaches it to a GitHub release. Runs when a release is published or a version tag
+# (v2.3, v2.4...) is pushed, or by hand from the Actions tab.
 name: Mac .dmg
 
 on:
+  release:
+    types: [published]
   push:
     tags: ['v*']
   workflow_dispatch:
