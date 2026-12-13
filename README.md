@@ -136,7 +136,8 @@ makepkg -si
 g++ -std=c++17 -O2 main.cpp -o obby -I<raylib>/src <raylib>/src/libraylib.a -lGL -lm -lpthread -ldl -lrt -lX11
 ```
 
-**Windows** (cross-compiling with MinGW-w64, raylib built for Windows):
+**Windows**: download `SkyObby-<version>.exe` from the [releases](../../releases) (one file, no
+install), or cross-compile with MinGW-w64 and raylib built for Windows:
 
 ```
 x86_64-w64-mingw32-g++ -std=c++17 -O2 main.cpp platform_win.cpp -o SkyObby.exe -I<raylib>/src \

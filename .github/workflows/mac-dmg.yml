@@ -1,7 +1,8 @@
-# Builds Sky Obby.app for Macs with Apple silicon and Intel, packs it into a .dmg and
+# Builds Sky Obby.app for Macs with Apple silicon and Intel, packs it into a .dmg,
+# cross-compiles SkyObby.exe for Windows, and
 # attaches it to a GitHub release. Runs when a release is published or a version tag
 # (v2.3, v2.4...) is pushed, or by hand from the Actions tab.
-name: Mac .dmg
+name: Mac .dmg and Windows .exe
 
 on:
   release:
@@ -63,3 +64,37 @@ jobs:
           else
             gh release create "$TAG" "SkyObby-$VERSION.dmg" --title "Sky Obby $VERSION" --notes "$NOTES"
           fi
+
+  exe:
+    needs: dmg   # the Mac job creates the release; this adds the Windows .exe to it
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Windows cross compiler
+        run: sudo apt-get update -q && sudo apt-get install -y -q g++-mingw-w64-x86-64-posix
+
+      - name: Build raylib 6.2 for Windows
+        run: |
+          git clone --depth 1 --branch 6.2 https://github.com/raysan5/raylib.git raylib
+          cd raylib/src
+          make PLATFORM=PLATFORM_DESKTOP OS=Windows_NT CC=x86_64-w64-mingw32-gcc AR=x86_64-w64-mingw32-ar -j4 || true
+          rm -f libraylib.a
+          x86_64-w64-mingw32-ar rcs libraylib.a rcore.o rshapes.o rtextures.o rtext.o rglfw.o rmodels.o raudio.o
+
+      - name: Build SkyObby.exe
+        run: |
+          printf '1 ICON "%s"\n' "$PWD/icon/skyobby.ico" > icon.rc
+          x86_64-w64-mingw32-windres icon.rc -O coff -o icon.o
+          VERSION=$(grep '^pkgver=' packaging/arch/PKGBUILD | cut -d= -f2)
+          x86_64-w64-mingw32-g++ -std=c++17 -O2 main.cpp platform_win.cpp icon.o -o "SkyObby-$VERSION.exe" -I. -Iraylib/src raylib/src/libraylib.a \
+            -lopengl32 -lgdi32 -lwinmm -lws2_32 -liphlpapi -static -static-libgcc -static-libstdc++ -mwindows
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Add it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in v*) ;; *) TAG="v$VERSION" ;; esac
+          gh release upload "$TAG" "SkyObby-$VERSION.exe" --clobber
