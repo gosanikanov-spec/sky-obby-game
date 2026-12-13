@@ -1,6 +1,6 @@
 # Builds Sky Obby.app for Macs with Apple silicon and Intel, packs it into a .dmg,
 # cross-compiles SkyObby.exe for Windows, and
-# attaches it to a GitHub release. Runs when a release is published or a version tag
+# attaches both to a GitHub release. Runs when a release is published or a version tag
 # (v2.3, v2.4...) is pushed, or by hand from the Actions tab.
 name: Mac .dmg and Windows .exe
 
